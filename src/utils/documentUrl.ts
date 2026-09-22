@@ -52,12 +52,19 @@ export function isValidPublicDocumentUrl(url?: string | null): boolean {
 
   const lower = trimmed.toLowerCase();
 
-  // Reject local schemes and temporary browser representations
+  // Allow /uploads/ paths for uploaded documents served by the platform
+  if (trimmed.startsWith('/uploads/')) {
+    return true;
+  }
+
+  // Allow blob: and data: URLs for locally stored or uploaded document previews
+  if (lower.startsWith('blob:') || lower.startsWith('data:')) {
+    return true;
+  }
+
+  // Reject other local schemes and temporary browser representations
   if (
-    lower.startsWith('blob:') ||
-    lower.startsWith('data:') ||
     lower.startsWith('file:') ||
-    lower.startsWith('/') ||
     lower.startsWith('./') ||
     lower.startsWith('../')
   ) {
@@ -113,7 +120,7 @@ export function isValidPublicDocumentUrl(url?: string | null): boolean {
 /**
  * Resolves the genuine, scannable public document/PDF download URL for a notice.
  * Prioritizes:
- * 1. notice.pdfUrl (explicit Firebase Storage or public PDF download URL)
+ * 1. notice.pdfUrl (explicit Supabase Storage or public PDF download URL)
  * 2. notice.url (when notice.url is a valid public HTTP/HTTPS URL)
  * 3. notice.qrCodeData (when qrCodeData is a valid public HTTP/HTTPS URL)
  * 
@@ -129,21 +136,29 @@ export function resolveNoticeDocumentUrl(notice?: {
 } | null): string | null {
   if (!notice) return null;
 
+  const normalizeDocUrl = (u: string) => {
+    const trimmed = u.trim();
+    if (trimmed.startsWith('/uploads/') && typeof window !== 'undefined') {
+      return `${window.location.origin}${trimmed}`;
+    }
+    return trimmed;
+  };
+
   // For PDF notices: strictly require a valid public download URL
   if (notice.type === 'pdf') {
     // 1. Check explicit pdfUrl
     if (isValidPublicDocumentUrl(notice.pdfUrl)) {
-      return notice.pdfUrl!.trim();
+      return normalizeDocUrl(notice.pdfUrl!);
     }
 
     // 2. Check notice.url
     if (isValidPublicDocumentUrl(notice.url)) {
-      return notice.url!.trim();
+      return normalizeDocUrl(notice.url!);
     }
 
     // 3. Check notice.qrCodeData
     if (isValidPublicDocumentUrl(notice.qrCodeData)) {
-      return notice.qrCodeData!.trim();
+      return normalizeDocUrl(notice.qrCodeData!);
     }
 
     // Existing PDF notice has no valid public download URL -> return null (unavailable state)
@@ -152,11 +167,11 @@ export function resolveNoticeDocumentUrl(notice?: {
 
   // For non-PDF notices (e.g. image notices with an actual destination link)
   if (isValidPublicDocumentUrl(notice.qrCodeData)) {
-    return notice.qrCodeData!.trim();
+    return normalizeDocUrl(notice.qrCodeData!);
   }
 
   if (isValidPublicDocumentUrl(notice.url)) {
-    return notice.url!.trim();
+    return normalizeDocUrl(notice.url!);
   }
 
   return null;

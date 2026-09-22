@@ -3,6 +3,7 @@ import { login } from "../../services/auth/authService";
 import { getUserByUID } from "../../firebase/firestore";
 import { storeEngine } from "../../store";
 import CaptchaWidget, { verifyCaptchaWithBackend, resetRecaptcha } from "../../components/CaptchaWidget";
+import { NbkristLogo } from "../../components/NbkristLogo";
 
 const LoginPage = () => {
   const [email, setEmail] = useState("");
@@ -76,6 +77,9 @@ const LoginPage = () => {
   return (
     <div className="min-h-screen flex items-center justify-center bg-slate-950 p-4">
       <div className="w-full max-w-md bg-slate-900 rounded-xl p-8 shadow-xl border border-slate-800">
+        <div className="flex justify-center mb-3">
+          <NbkristLogo className="w-20 h-20 rounded-2xl shadow-xl border border-slate-800" />
+        </div>
         <h1 className="text-3xl font-black text-center text-white mb-2 tracking-tight">
           NBKRIST
         </h1>

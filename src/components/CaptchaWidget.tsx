@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { ShieldCheck, AlertCircle, RefreshCw } from "lucide-react";
+import { getBackendApiUrl, RENDER_BACKEND_URL } from "../config/backendUrl";
 
 declare global {
   interface Window {
@@ -238,7 +239,7 @@ export function resetRecaptcha(): void {
 
 /**
  * Backend verification helper that calls the backend /api/auth/captcha/verify endpoint
- * using VITE_BACKEND_URL (configured for Netlify/production).
+ * using safe backend resolution (Render backend in production, same-origin in preview).
  */
 export async function verifyCaptchaWithBackend(recaptchaToken: string): Promise<{ success: boolean; error?: string }> {
   if (!recaptchaToken || !recaptchaToken.trim()) {
@@ -246,17 +247,31 @@ export async function verifyCaptchaWithBackend(recaptchaToken: string): Promise<
   }
 
   try {
-    const rawBackend = import.meta.env.VITE_BACKEND_URL || "";
-    const backendUrl = rawBackend.replace(/\/+$/, "");
-    const endpoint = backendUrl ? `${backendUrl}/api/auth/captcha/verify` : "/api/auth/captcha/verify";
+    const primaryEndpoint = getBackendApiUrl("/api/auth/captcha/verify");
+    const fallbackEndpoint = `${RENDER_BACKEND_URL}/api/auth/captcha/verify`;
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ recaptchaToken: recaptchaToken.trim() }),
-    });
+    let res: Response;
+    try {
+      res = await fetch(primaryEndpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ recaptchaToken: recaptchaToken.trim() }),
+      });
+    } catch (primaryErr) {
+      if (primaryEndpoint !== fallbackEndpoint) {
+        res = await fetch(fallbackEndpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ recaptchaToken: recaptchaToken.trim() }),
+        });
+      } else {
+        throw primaryErr;
+      }
+    }
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.success) {
@@ -271,7 +286,7 @@ export async function verifyCaptchaWithBackend(recaptchaToken: string): Promise<
     console.warn("reCAPTCHA backend verification network error:", err);
     return {
       success: false,
-      error: "Unable to reach backend verification service. Please verify VITE_BACKEND_URL configuration.",
+      error: "Unable to reach backend verification service. Please ensure the Render backend is online.",
     };
   }
 }

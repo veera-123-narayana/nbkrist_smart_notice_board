@@ -1,8 +1,8 @@
+import { getBackendApiUrl } from "../../config/backendUrl";
+
 export async function sendTelegramNotice(data: any) {
   try {
-    const rawBackend = import.meta.env.VITE_BACKEND_URL || "";
-    const backendUrl = rawBackend.replace(/\/+$/, "");
-    const endpoint = backendUrl ? `${backendUrl}/telegram/send` : "/telegram/send";
+    const endpoint = getBackendApiUrl("/telegram/send");
 
     const response = await fetch(endpoint, {
       method: "POST",

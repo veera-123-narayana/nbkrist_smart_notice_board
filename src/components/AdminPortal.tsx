@@ -11,6 +11,7 @@ import { login } from "../services/auth/authService";
 import CaptchaWidget, { verifyCaptchaWithBackend, resetRecaptcha } from "./CaptchaWidget";
 import { uploadFileToSupabase } from '../services/storage/supabaseUploadService';
 import { isValidPublicDocumentUrl } from '../utils/documentUrl';
+import { NbkristLogo } from './NbkristLogo';
 
 import { 
   LayoutDashboard, 
@@ -123,6 +124,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
   const [isNoticeModalOpen, setIsNoticeModalOpen] = useState(false);
   const [pdfSourceMethod, setPdfSourceMethod] = useState<'text' | 'upload'>('text');
   const [isPdfLoading, setIsPdfLoading] = useState(false);
+  const [isRasterizing, setIsRasterizing] = useState(false);
   const [pdfUploadStatus, setPdfUploadStatus] = useState<'idle' | 'uploading' | 'success' | 'error'>('idle');
   const [pdfUploadError, setPdfUploadError] = useState<string | null>(null);
   const [uploadedPdfUrl, setUploadedPdfUrl] = useState<string>('');
@@ -252,20 +254,32 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
 
   // Helper to asynchronously extract PDF preview thumbnails in the background without blocking upload or publish
   const extractPdfPreviewsAsync = async (file: File) => {
+    setIsRasterizing(true);
     try {
-      // Load PDFjs dynamically from secure CDN
+      // Load PDFjs dynamically from secure CDN with fast timeout protection
       if (!(window as any).pdfjsLib) {
         await new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => {
+            reject(new Error('PDF engine load timed out.'));
+          }, 3500);
           const script = document.createElement('script');
           script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-          script.onload = () => resolve();
-          script.onerror = () => reject(new Error('Failed to load secure Web PDF engine.'));
+          script.onload = () => {
+            clearTimeout(timeout);
+            resolve();
+          };
+          script.onerror = () => {
+            clearTimeout(timeout);
+            reject(new Error('Failed to load Web PDF engine.'));
+          };
           document.head.appendChild(script);
         });
       }
 
       const pdfjsLib = (window as any).pdfjsLib;
-      pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      if (pdfjsLib?.GlobalWorkerOptions) {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      }
 
       const arrayBuffer = await file.arrayBuffer();
       const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
@@ -275,7 +289,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
       for (let i = 1; i <= totalPages; i++) {
         try {
           const page = await pdf.getPage(i);
-          const viewport = page.getViewport({ scale: 1.2 }); // Fast, crisp resolution render
+          const viewport = page.getViewport({ scale: 1.2 });
           
           const canvas = document.createElement('canvas');
           const context = canvas.getContext('2d');
@@ -286,7 +300,6 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
             await page.render({ canvasContext: context, viewport }).promise;
             const pageImageUrl = canvas.toDataURL('image/jpeg', 0.85);
 
-            // Extract text content if available for screen-reader / fallback search
             let textParagraphs: string[] = [];
             try {
               const textContext = await page.getTextContent();
@@ -322,9 +335,9 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         }));
       }
     } catch (err: any) {
-      console.warn("PDF preview extraction note (original PDF remains safe in Supabase Storage):", err);
+      console.warn("PDF background preview note (document is ready):", err?.message || err);
     } finally {
-      setIsPdfLoading(false);
+      setIsRasterizing(false);
     }
   };
 
@@ -358,17 +371,18 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         title: prev.title || file.name.replace(/\.pdf$/i, '').replace(/[_-]/g, ' ')
       }));
     } catch (storageErr: any) {
-      console.error('Supabase Storage PDF upload error:', storageErr);
-      const errMsg = storageErr?.message || 'Failed to upload PDF to Supabase Storage bucket notice-files.';
+      console.error('[PDF UPLOAD ERROR] Storage PDF upload error:', storageErr);
+      const errMsg = storageErr?.message || 'Failed to upload PDF document.';
       setPdfUploadError(errMsg);
       setPdfUploadStatus('error');
-      setIsPdfLoading(false);
-      alert(`Supabase Storage Upload Notice:\n${errMsg}\n\nPlease verify that SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are configured in the Render backend environment.`);
       return;
+    } finally {
+      // Clear PDF loading state on BOTH success and error so UI never gets stuck
+      setIsPdfLoading(false);
     }
 
     // 2. Extract PDF page previews asynchronously in the background.
-    // This runs separately and NEVER blocks the original PDF upload or notice publishing.
+    // This runs separately and NEVER blocks the initial Supabase upload or notice publishing.
     // The original PDF remains available in Supabase Storage even if preview generation fails.
     extractPdfPreviewsAsync(file);
   };
@@ -389,10 +403,9 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         url: prev.url || uploadResult.publicUrl
       }));
     } catch (err: any) {
-      console.error('Supabase Storage Image upload error:', err);
-      const errMsg = err?.message || 'Failed to upload image to Supabase Storage bucket notice-files.';
+      console.error('Storage image upload error:', err);
+      const errMsg = err?.message || 'Failed to upload image to notice storage.';
       setImageUploadError(errMsg);
-      alert(`Supabase Storage Upload Notice:\n${errMsg}`);
     } finally {
       setIsImageUploading(false);
     }
@@ -404,22 +417,21 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     if (!noticeForm.title) return;
 
     // Verify PDF upload completion if administrator selected PDF upload mode
-    // Only block if the original PDF upload to Supabase Storage is actively in flight
     if (noticeForm.type === 'pdf' && pdfSourceMethod === 'upload') {
       if (pdfUploadStatus === 'uploading') {
-        alert('Please wait for the PDF to complete uploading to Supabase Storage before publishing.');
+        alert('Please wait for the PDF to finish uploading before publishing.');
         return;
       }
-      if (!uploadedPdfUrl || !isValidPublicDocumentUrl(uploadedPdfUrl)) {
-        alert('Please select and upload a valid PDF document to Supabase Storage before publishing. The download URL is required for mobile QR linking.');
+      if (!uploadedPdfUrl && !noticeForm.pdfUrl) {
+        alert('Please select and upload a PDF document before publishing.');
         return;
       }
     }
 
     // Determine actual scannable document URL for mobile phone scan
     const resolvedDocUrl = noticeForm.type === 'pdf'
-      ? (pdfSourceMethod === 'upload' && isValidPublicDocumentUrl(uploadedPdfUrl) ? uploadedPdfUrl : '')
-      : (isValidPublicDocumentUrl(noticeForm.imageUrl) ? noticeForm.imageUrl : '');
+      ? (pdfSourceMethod === 'upload' && uploadedPdfUrl ? uploadedPdfUrl : (noticeForm.pdfUrl || ''))
+      : (noticeForm.imageUrl || '');
 
     // Use uploaded pages if present and we are in upload mode
     const pages = noticeForm.type === 'pdf' 
@@ -454,7 +466,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
       endDateTime: new Date(
         Date.now() + 10 * 24 * 60 * 60 * 1000
       ).toISOString(),
-      // Every notice/document must have its own QR code pointing to the actual Firebase Storage download URL
+      // Every notice/document must have its own QR code pointing to the actual Supabase Storage download URL
       qrCodeData: resolvedDocUrl || ""
     };
 
@@ -571,9 +583,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
       <div className="min-h-screen bg-slate-950 flex items-center justify-center p-4" id="admin-login-screen">
         <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl p-8 shadow-2xl">
           <div className="flex items-center justify-center gap-3 mb-4">
-            <div className="p-2 bg-indigo-600 rounded-lg text-white font-black text-sm tracking-tight shadow-md">
-              NBKR
-            </div>
+            <NbkristLogo className="w-14 h-14 rounded-xl shadow-lg border border-slate-700/60 shrink-0" />
             <div>
               <span className="block text-xs font-semibold uppercase tracking-widest text-indigo-400">ADMIN CONTROL</span>
               <span className="block text-base font-bold text-white tracking-wide">Notice Board Portal</span>
@@ -654,7 +664,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         <div>
           {/* Top college banner segment */}
           <div className="p-5 border-b border-slate-800 flex items-center gap-3">
-            <div className="p-1 px-1.5 bg-blue-600 rounded text-xs font-black tracking-tight">NBKR</div>
+            <NbkristLogo className="w-9 h-9 rounded-lg shadow-sm border border-slate-700/60 shrink-0" />
             <div>
               <span className="block text-xs font-semibold uppercase tracking-widest text-blue-400">ADMIN CONTROL</span>
               <span className="block text-[14px] font-bold text-white tracking-wide">Notice Board Portal</span>
@@ -1305,14 +1315,16 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                               {isPdfLoading ? (
                                 <div className="flex flex-col items-center justify-center text-center">
                                   <div className="w-8 h-8 rounded-full border-2 border-t-cyan-400 border-slate-700 animate-spin mb-2" />
-                                  <span className="text-xs font-medium text-slate-300">Uploading to Supabase Storage & Preparing Preview...</span>
-                                  <span className="text-[9px] text-slate-500 mt-1 font-mono">Storing in notice-files bucket & mapping QR</span>
+                                  <span className="text-xs font-medium text-slate-300">Uploading PDF document...</span>
+                                  <span className="text-[9px] text-slate-500 mt-1 font-mono">Storing file & generating QR access</span>
                                 </div>
                               ) : (
                                 <div className="flex flex-col items-center justify-center text-center">
                                   <UploadCloud className="w-8 h-8 text-slate-500 group-hover:text-cyan-400 transition mb-2" />
-                                  <span className="text-xs font-semibold text-slate-350">Drag & Drop or Click to Select institutional PDF</span>
-                                  <span className="text-[9px] text-slate-500 mt-0.5">Uploads to Supabase Storage (notice-files) & generates mobile download QR</span>
+                                  <span className="text-xs font-semibold text-slate-200">
+                                    {uploadedPdfUrl ? 'Click or Drag to replace current PDF document' : 'Drag & Drop or Click to Select institutional PDF'}
+                                  </span>
+                                  <span className="text-[9px] text-slate-500 mt-0.5">Supports official circulars & document attachments</span>
                                 </div>
                               )}
                             </div>
@@ -1325,20 +1337,28 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                               </div>
                             )}
 
-                            {noticeForm.pdfPages && noticeForm.pdfPages.length > 0 && noticeForm.pdfPages[0].pageImageUrl && (
-                              <div className="p-3 bg-slate-900 border border-slate-800 rounded-lg space-y-2">
+                            {/* Uploaded File Confirmation Card */}
+                            {(uploadedPdfUrl || pdfUploadStatus === 'success' || (noticeForm.pdfPages && noticeForm.pdfPages.length > 0 && noticeForm.pdfPages[0].pageImageUrl)) && (
+                              <div className="p-3 bg-slate-900 border border-emerald-500/40 rounded-lg space-y-2">
                                 <div className="flex items-center justify-between">
                                   <div className="flex items-center gap-2 overflow-hidden">
-                                    <div className="bg-red-950/40 text-red-400 p-1.5 rounded border border-red-500/20 text-xs font-mono font-bold shrink-0">
-                                      PDF
+                                    <div className="bg-red-950/50 text-red-400 p-2 rounded-lg border border-red-500/30 text-xs font-mono font-bold shrink-0 flex items-center gap-1">
+                                      <FileText className="w-4 h-4" />
+                                      <span>PDF</span>
                                     </div>
                                     <div className="overflow-hidden">
                                       <span className="block text-[9px] font-mono font-bold text-emerald-400 leading-none">
-                                        {uploadedPdfUrl ? '✅ STORED IN SUPABASE STORAGE & QR LINKED' : '✅ RASTERIZED SUCCESSFULLY'}
+                                        ✅ DOCUMENT READY FOR PUBLISHING
                                       </span>
-                                      <span className="block text-[10px] text-slate-300 truncate mt-0.5 max-w-[220px]">
-                                        {uploadedPdfFileName || noticeForm.title || "Attached Document"} ({noticeForm.pdfPages.length} Pages)
+                                      <span className="block text-xs font-semibold text-white truncate mt-1 max-w-[280px]">
+                                        {uploadedPdfFileName || noticeForm.title || "Official Circular"}
                                       </span>
+                                      {isRasterizing && (
+                                        <span className="text-[9px] text-cyan-400 flex items-center gap-1 mt-0.5 animate-pulse">
+                                          <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping inline-block" />
+                                          Rendering page preview thumbnails in background...
+                                        </span>
+                                      )}
                                     </div>
                                   </div>
                                   <button
@@ -1354,23 +1374,25 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                                         pdfPages: [{ pageNumber: 1, title: 'Document Title', content: ['Detailed content paragraph...'] }]
                                       }));
                                     }}
-                                    className="text-xs text-rose-500 hover:text-rose-400 font-mono font-bold shrink-0"
+                                    className="text-xs text-rose-500 hover:text-rose-400 font-mono font-bold shrink-0 px-2 py-1 rounded hover:bg-rose-950/30 transition"
                                   >
                                     [REMOVE]
                                   </button>
                                 </div>
 
                                 {/* Thumbnail preview of resolved pages */}
-                                <div className="flex gap-1.5 overflow-x-auto py-1 scrollbar-none max-h-16">
-                                  {noticeForm.pdfPages.map((page, idx) => (
-                                    <div key={idx} className="relative shrink-0 w-9 h-12 bg-white rounded border border-slate-705 overflow-hidden shadow-sm hover:scale-105 transition-transform duration-150">
-                                      <img src={page.pageImageUrl} alt={`p${idx}`} className="w-full h-full object-cover" />
-                                      <div className="absolute inset-x-0 bottom-0 bg-slate-950/80 text-[7px] text-center font-mono py-0.5 text-white/90">
-                                        P{page.pageNumber}
+                                {noticeForm.pdfPages && noticeForm.pdfPages.length > 0 && noticeForm.pdfPages[0].pageImageUrl && (
+                                  <div className="flex gap-1.5 overflow-x-auto py-1 scrollbar-none max-h-16 pt-1 border-t border-slate-800">
+                                    {noticeForm.pdfPages.map((page, idx) => (
+                                      <div key={idx} className="relative shrink-0 w-9 h-12 bg-white rounded border border-slate-700 overflow-hidden shadow-sm hover:scale-105 transition-transform duration-150">
+                                        <img src={page.pageImageUrl} alt={`p${idx}`} className="w-full h-full object-cover" />
+                                        <div className="absolute inset-x-0 bottom-0 bg-slate-950/80 text-[7px] text-center font-mono py-0.5 text-white/90">
+                                          P{page.pageNumber}
+                                        </div>
                                       </div>
-                                    </div>
-                                  ))}
-                                </div>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>

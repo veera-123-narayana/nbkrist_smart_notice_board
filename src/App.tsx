@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import AdminPortal from './components/AdminPortal';
 import KioskDisplay from './components/KioskDisplay';
+import { NbkristLogo } from './components/NbkristLogo';
 import { Monitor, Shield, Sparkles, LayoutGrid, Calendar, HelpCircle } from 'lucide-react';
 
 export default function App() {
@@ -99,11 +100,7 @@ export default function App() {
       {/* 1. Portal Heading Container */}
       <header className="relative z-10 max-w-7xl mx-auto w-full px-6 pt-8 flex items-center justify-between">
         <div className="flex items-center gap-3">
-          <svg viewBox="0 0 100 100" className="w-[45px] h-[45px] text-indigo-400" fill="currentColor">
-            <polygon points="50,10 90,30 90,70 50,90 10,70 10,30" className="stroke-2 fill-none stroke-indigo-500" />
-            <circle cx="50" cy="50" r="28" className="fill-indigo-950/80 stroke-1 stroke-indigo-500/20" />
-            <text x="50" y="55" textAnchor="middle" className="font-serif font-black text-xs fill-indigo-200">NBKR</text>
-          </svg>
+          <NbkristLogo className="w-12 h-12 text-indigo-400" />
           <div>
             <h1 className="text-sm font-black font-sans uppercase tracking-[0.15em] text-white leading-none">NBKRIST</h1>
             <span className="text-[10px] text-slate-500 font-mono font-bold tracking-tight">INSTITUTE OF SCIENCE & TECHNOLOGY</span>

@@ -10,6 +10,7 @@ import useScreens from "../hooks/useScreens";
 import { Notice, ThemeConfig } from "../types";
 import CollegeQRCode from "./CollegeQRCode";
 import AnimatedBackground from "./AnimatedBackground";
+import { NbkristLogo } from "./NbkristLogo";
 import { registerOrUpdateDevice, sendDeviceHeartbeat } from "../services/devices/deviceService";
 import { resolveNoticeDocumentUrl } from "../utils/documentUrl";
 
@@ -358,14 +359,9 @@ export default function KioskDisplay({
 
         {/* Right Side: College Mini Seal, Clock & Network Feed */}
         <div className="flex items-center gap-5">
-          {/* Official college crest vector representation */}
-          <div className="bg-white/95 p-1.5 rounded-md flex items-center gap-2 shadow-inner border border-white/20">
-            <svg viewBox="0 0 100 100" className="w-[50px] h-[50px] text-blue-900" fill="currentColor">
-              <polygon points="50,10 90,30 90,70 50,90 10,70 10,30" className="stroke-2 fill-none stroke-blue-900" />
-              <circle cx="50" cy="50" r="28" className="fill-blue-100" />
-              <path d="M50,22 L50,78 M22,50 L78,50 M30,30 L70,70 M30,70 L70,30" className="stroke-blue-900 stroke-1 opacity-40" />
-              <text x="50" y="55" textAnchor="middle" className="font-serif font-black text-xs">NBKR</text>
-            </svg>
+          {/* Official NBKRIST institutional crest */}
+          <div className="bg-black p-0.5 rounded-xl flex items-center shadow-lg border border-slate-700/70 overflow-hidden">
+            <NbkristLogo className="w-[52px] h-[52px]" />
           </div>
 
           <div className="flex flex-col items-end border-l border-white/15 pl-4">
