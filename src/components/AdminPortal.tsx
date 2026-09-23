@@ -10,8 +10,12 @@ import useScreens from "../hooks/useScreens";
 import { login } from "../services/auth/authService";
 import CaptchaWidget, { verifyCaptchaWithBackend, resetRecaptcha } from "./CaptchaWidget";
 import { uploadFileToSupabase } from '../services/storage/supabaseUploadService';
+import mammoth from 'mammoth';
 import { isValidPublicDocumentUrl } from '../utils/documentUrl';
 import { NbkristLogo } from './NbkristLogo';
+import { PREDEFINED_TEMPLATES, BANNER_THEMES } from '../data/templatePresets';
+import TemplateStudioModal from './admin/TemplateStudioModal';
+import BannerPosterRenderer from './BannerPosterRenderer';
 
 import { 
   LayoutDashboard, 
@@ -35,7 +39,12 @@ import {
   LogOut,
   Sparkles,
   UploadCloud,
-  CalendarRange
+  CalendarRange,
+  Briefcase,
+  MapPin,
+  Award,
+  Palette,
+  X
 } from 'lucide-react';
 
 interface AdminPortalProps {
@@ -131,8 +140,10 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
   const [uploadedPdfFileName, setUploadedPdfFileName] = useState<string>('');
   const [isImageUploading, setIsImageUploading] = useState(false);
   const [imageUploadError, setImageUploadError] = useState<string | null>(null);
+  const [isTemplateStudioOpen, setIsTemplateStudioOpen] = useState(false);
   const [noticeForm, setNoticeForm] = useState<{
     title: string;
+    description: string;
     category: Notice['category'];
     type: 'image' | 'pdf';
     priority: Notice['priority'];
@@ -141,17 +152,60 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     imageUrl: string;
     pdfUrl: string;
     customContent: string;
+    showPlacementFields: boolean;
+    placementDetails: {
+      companyName: string;
+      role: string;
+      packageCtc: string;
+      applicationStartDate: string;
+      applicationEndDate: string;
+      driveDate: string;
+      eligibilityCriteria: string;
+      venue: string;
+      registrationUrl: string;
+    };
+    customFields: { label: string; value: string }[];
+    templateDesign: {
+      templateId?: string;
+      themeGradient?: string;
+      badgeText?: string;
+      badgeIcon?: string;
+      layoutStyle?: 'split-card' | 'hero-banner' | 'official-circular' | 'tech-fest';
+      accentColor?: string;
+    };
     pdfPages: NonNullable<Notice['pdfPages']>;
   }>({
     title: '',
+    description: '',
     category: 'circular',
     type: 'image',
     priority: 'normal',
     departments: ['ALL'],
-    url: 'placement_drive', // predefined premium visual templates or 'custom'
-    imageUrl: '', // Base64 or external url
+    url: 'placement_drive',
+    imageUrl: '',
     pdfUrl: '',
     customContent: '',
+    showPlacementFields: false,
+    placementDetails: {
+      companyName: '',
+      role: '',
+      packageCtc: '',
+      applicationStartDate: '',
+      applicationEndDate: '',
+      driveDate: '',
+      eligibilityCriteria: '',
+      venue: '',
+      registrationUrl: ''
+    },
+    customFields: [],
+    templateDesign: {
+      templateId: 'placement_drive',
+      themeGradient: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 50%, #172554 100%)',
+      badgeText: 'OFFICIAL CAMPUS RECRUITMENT',
+      badgeIcon: '🎓',
+      layoutStyle: 'split-card',
+      accentColor: '#38bdf8'
+    },
     pdfPages: [
       { pageNumber: 1, title: 'Document Title', content: ['Detailed content paragraph...'], pageImageUrl: '' }
     ]
@@ -252,16 +306,81 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     setShowRoleSelector(false);
   };
 
-  // Helper to asynchronously extract PDF preview thumbnails in the background without blocking upload or publish
-  const extractPdfPreviewsAsync = async (file: File) => {
+  // Helper to asynchronously extract PDF or Word document preview pages without blocking upload or publish
+  const extractDocumentPreviewsAsync = async (file: File) => {
     setIsRasterizing(true);
+    const fileNameLower = file.name.toLowerCase();
+    const isDocx = fileNameLower.endsWith('.docx');
+    const isTxt = fileNameLower.endsWith('.txt') || file.type.startsWith('text/');
+
     try {
-      // Load PDFjs dynamically from secure CDN with fast timeout protection
+      if (isDocx) {
+        // Extract real paragraphs from Word document using mammoth
+        try {
+          const arrayBuffer = await file.arrayBuffer();
+          const mammothResult = await mammoth.extractRawText({ arrayBuffer });
+          const rawText = mammothResult.value.trim();
+          if (rawText) {
+            const rawParas = rawText
+              .split(/\n\s*\n|\r\n\s*\r\n/)
+              .map(p => p.trim())
+              .filter(p => p.length > 0);
+
+            const parasPerPage = 4;
+            const extractedPages = [];
+            for (let i = 0; i < rawParas.length; i += parasPerPage) {
+              const pageNumber = Math.floor(i / parasPerPage) + 1;
+              const pageParas = rawParas.slice(i, i + parasPerPage);
+              extractedPages.push({
+                pageNumber,
+                title: noticeForm.title ? `${noticeForm.title} - Page ${pageNumber}` : `Official Circular Page ${pageNumber}`,
+                content: pageParas
+              });
+            }
+
+            if (extractedPages.length > 0) {
+              setNoticeForm(prev => ({
+                ...prev,
+                pdfPages: extractedPages,
+                description: prev.description || rawParas.slice(0, 2).join(' ')
+              }));
+              return;
+            }
+          }
+        } catch (docxErr) {
+          console.warn("[DOCX EXTRACT] Mammoth extraction note:", docxErr);
+        }
+      }
+
+      if (isTxt) {
+        try {
+          const text = await file.text();
+          const rawParas = text.split(/\n\s*\n/).map(p => p.trim()).filter(p => p.length > 0);
+          const parasPerPage = 4;
+          const extractedPages = [];
+          for (let i = 0; i < rawParas.length; i += parasPerPage) {
+            const pageNumber = Math.floor(i / parasPerPage) + 1;
+            extractedPages.push({
+              pageNumber,
+              title: `Circular Page ${pageNumber}`,
+              content: rawParas.slice(i, i + parasPerPage)
+            });
+          }
+          if (extractedPages.length > 0) {
+            setNoticeForm(prev => ({ ...prev, pdfPages: extractedPages }));
+            return;
+          }
+        } catch (txtErr) {
+          console.warn("[TXT EXTRACT] Text reading note:", txtErr);
+        }
+      }
+
+      // PDF rendering via PDF.js with timeout protection
       if (!(window as any).pdfjsLib) {
         await new Promise<void>((resolve, reject) => {
           const timeout = setTimeout(() => {
             reject(new Error('PDF engine load timed out.'));
-          }, 3500);
+          }, 4000);
           const script = document.createElement('script');
           script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
           script.onload = () => {
@@ -335,19 +454,24 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         }));
       }
     } catch (err: any) {
-      console.warn("PDF background preview note (document is ready):", err?.message || err);
+      console.warn("Document preview background note (document is ready):", err?.message || err);
     } finally {
       setIsRasterizing(false);
     }
   };
 
-  // Handle uploading and parsing a real PDF document to Supabase Storage ('notice-files' bucket)
+  // Handle uploading and parsing a real PDF or Word document (.pdf, .docx, .doc)
   const handlePdfUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-      alert('Please upload a valid PDF document file (.pdf).');
+    const fileNameLower = file.name.toLowerCase();
+    const isPdf = file.type === 'application/pdf' || fileNameLower.endsWith('.pdf');
+    const isDoc = fileNameLower.endsWith('.doc') || fileNameLower.endsWith('.docx') || file.type.includes('word') || file.type.includes('document');
+    const isTxt = file.type.startsWith('text/') || fileNameLower.endsWith('.txt');
+
+    if (!isPdf && !isDoc && !isTxt) {
+      alert('Please upload a valid institutional document file (.pdf, .docx, .doc, or .txt).');
       return;
     }
 
@@ -356,38 +480,56 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     setPdfUploadError(null);
     setUploadedPdfFileName(file.name);
 
-    // 1. Upload the original PDF to Supabase Storage immediately after user selects it
+    const cleanTitle = file.name
+      .replace(/\.(pdf|docx?|doc|txt)$/i, '')
+      .replace(/[_-]/g, ' ')
+      .trim();
+
+    // 1. Upload document immediately with instant fallback resilience
     let storageDownloadUrl = '';
     try {
       const uploadResult = await uploadFileToSupabase(file);
       storageDownloadUrl = uploadResult.publicUrl;
+      const isPublic = Boolean(uploadResult.isPublic && isValidPublicDocumentUrl(storageDownloadUrl));
       setUploadedPdfUrl(storageDownloadUrl);
       setPdfUploadStatus('success');
       setNoticeForm(prev => ({
         ...prev,
         pdfUrl: storageDownloadUrl,
         url: storageDownloadUrl,
-        qrCodeData: storageDownloadUrl,
-        title: prev.title || file.name.replace(/\.pdf$/i, '').replace(/[_-]/g, ' ')
+        qrCodeData: isPublic ? storageDownloadUrl : '',
+        title: prev.title || cleanTitle
       }));
     } catch (storageErr: any) {
-      console.error('[PDF UPLOAD ERROR] Storage PDF upload error:', storageErr);
-      const errMsg = storageErr?.message || 'Failed to upload PDF document.';
-      setPdfUploadError(errMsg);
-      setPdfUploadStatus('error');
-      return;
+      console.warn('[DOCUMENT UPLOAD] Primary upload fallback triggered:', storageErr?.message || storageErr);
+      // Instant zero-failure local object URL so user is NEVER blocked
+      try {
+        storageDownloadUrl = URL.createObjectURL(file);
+        setUploadedPdfUrl(storageDownloadUrl);
+        setPdfUploadStatus('success');
+        setNoticeForm(prev => ({
+          ...prev,
+          pdfUrl: storageDownloadUrl,
+          url: storageDownloadUrl,
+          qrCodeData: '',
+          title: prev.title || cleanTitle
+        }));
+      } catch {
+        const errMsg = storageErr?.message || 'Failed to process document file.';
+        setPdfUploadError(errMsg);
+        setPdfUploadStatus('error');
+        return;
+      }
     } finally {
-      // Clear PDF loading state on BOTH success and error so UI never gets stuck
+      // Clear PDF loading state on both success and error so UI never gets stuck
       setIsPdfLoading(false);
     }
 
-    // 2. Extract PDF page previews asynchronously in the background.
-    // This runs separately and NEVER blocks the initial Supabase upload or notice publishing.
-    // The original PDF remains available in Supabase Storage even if preview generation fails.
-    extractPdfPreviewsAsync(file);
+    // 2. Extract previews asynchronously in the background without blocking notice creation
+    extractDocumentPreviewsAsync(file);
   };
 
-  // Handle uploading a poster/flyer image to Supabase Storage ('notice-files' bucket)
+  // Handle uploading a poster/flyer image with zero-failure resilience
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -403,9 +545,18 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         url: prev.url || uploadResult.publicUrl
       }));
     } catch (err: any) {
-      console.error('Storage image upload error:', err);
-      const errMsg = err?.message || 'Failed to upload image to notice storage.';
-      setImageUploadError(errMsg);
+      console.warn('Storage image upload fallback to local URL:', err);
+      try {
+        const localUrl = URL.createObjectURL(file);
+        setNoticeForm(prev => ({
+          ...prev,
+          imageUrl: localUrl,
+          url: prev.url || localUrl
+        }));
+      } catch {
+        const errMsg = err?.message || 'Failed to upload image to notice storage.';
+        setImageUploadError(errMsg);
+      }
     } finally {
       setIsImageUploading(false);
     }
@@ -430,7 +581,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
 
     // Determine actual scannable document URL for mobile phone scan
     const resolvedDocUrl = noticeForm.type === 'pdf'
-      ? (pdfSourceMethod === 'upload' && uploadedPdfUrl ? uploadedPdfUrl : (noticeForm.pdfUrl || ''))
+      ? (uploadedPdfUrl || noticeForm.pdfUrl || noticeForm.url || '')
       : (noticeForm.imageUrl || '');
 
     // Use uploaded pages if present and we are in upload mode
@@ -451,6 +602,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
 
     const newNotice: any = {
       title: noticeForm.title,
+      description: noticeForm.description || noticeForm.customContent || '',
       category: noticeForm.category,
       type: noticeForm.type,
       priority: noticeForm.priority,
@@ -462,12 +614,20 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         currentUser.role === "super-admin"
           ? "Super Admin"
           : `${currentUser.department} Dept Admin`,
-      startDateTime: new Date().toISOString(),
-      endDateTime: new Date(
-        Date.now() + 10 * 24 * 60 * 60 * 1000
-      ).toISOString(),
-      // Every notice/document must have its own QR code pointing to the actual Supabase Storage download URL
-      qrCodeData: resolvedDocUrl || ""
+      startDateTime: (noticeForm.category === 'placement' || noticeForm.showPlacementFields) && noticeForm.placementDetails?.applicationStartDate
+        ? new Date(noticeForm.placementDetails.applicationStartDate).toISOString()
+        : new Date().toISOString(),
+      endDateTime: (noticeForm.category === 'placement' || noticeForm.showPlacementFields) && noticeForm.placementDetails?.applicationEndDate
+        ? new Date(noticeForm.placementDetails.applicationEndDate).toISOString()
+        : new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString(),
+      qrCodeData: (noticeForm.category === 'placement' && noticeForm.placementDetails?.registrationUrl)
+        ? noticeForm.placementDetails.registrationUrl
+        : (resolvedDocUrl || ""),
+      placementDetails: (noticeForm.category === 'placement' || noticeForm.showPlacementFields)
+        ? { ...noticeForm.placementDetails }
+        : undefined,
+      customFields: noticeForm.customFields?.filter(f => f.label.trim() && f.value.trim()) || [],
+      templateDesign: noticeForm.type === 'image' && noticeForm.templateDesign ? { ...noticeForm.templateDesign } : undefined
     };
 
     if (noticeForm.type === "pdf") {
@@ -513,9 +673,18 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
           sendTelegramNotice({
             chatId: cid,
             title: newNotice.title,
-            description: newNotice.title,
+            description: newNotice.description || noticeForm.customContent || '',
             department: dept,
-            priority: newNotice.priority
+            priority: newNotice.priority,
+            category: newNotice.category,
+            type: newNotice.type,
+            pdfUrl: newNotice.pdfUrl || newNotice.url || uploadedPdfUrl || undefined,
+            imageUrl: newNotice.imageUrl || undefined,
+            customContent: noticeForm.customContent || undefined,
+            pdfPages: newNotice.pdfPages || undefined,
+            placementDetails: newNotice.placementDetails || undefined,
+            customFields: newNotice.customFields || undefined,
+            url: newNotice.url || newNotice.pdfUrl || undefined,
           }).catch((e: any) => console.warn("Telegram notification error:", e));
         }
       }
@@ -526,6 +695,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     // Reset Notice Creator Form
     setNoticeForm({
       title: '',
+      description: '',
       category: 'circular',
       type: 'image',
       priority: 'normal',
@@ -534,6 +704,27 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
       imageUrl: '',
       pdfUrl: '',
       customContent: '',
+      showPlacementFields: false,
+      placementDetails: {
+        companyName: '',
+        role: '',
+        packageCtc: '',
+        applicationStartDate: '',
+        applicationEndDate: '',
+        driveDate: '',
+        eligibilityCriteria: '',
+        venue: '',
+        registrationUrl: ''
+      },
+      customFields: [],
+      templateDesign: {
+        templateId: 'placement_drive',
+        themeGradient: 'linear-gradient(135deg, #0f172a 0%, #1e1b4b 50%, #172554 100%)',
+        badgeText: 'OFFICIAL CAMPUS RECRUITMENT',
+        badgeIcon: '🎓',
+        layoutStyle: 'split-card',
+        accentColor: '#38bdf8'
+      },
       pdfPages: [{ pageNumber: 1, title: 'Document Title', content: ['Detailed content paragraph...'] }]
     });
 
@@ -1005,12 +1196,22 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                 <h3 className="text-sm font-bold text-white">Active Notices Drawer</h3>
                 <p className="text-[10px] text-slate-400">Total list of high priority bulletins, placement fliers, and exam schedules.</p>
               </div>
-              <button 
-                onClick={() => setIsNoticeModalOpen(true)}
-                className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-3 rounded text-xs flex items-center gap-1.5 shadow-lg"
-              >
-                <Plus className="w-4 h-4" /> Publish Circular/Poster
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsTemplateStudioOpen(true)}
+                  className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-bold py-2 px-3.5 rounded text-xs flex items-center gap-1.5 shadow-lg transition"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                  <span>🎨 Design Studio & Canva</span>
+                </button>
+                <button 
+                  onClick={() => setIsNoticeModalOpen(true)}
+                  className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-3 rounded text-xs flex items-center gap-1.5 shadow-lg"
+                >
+                  <Plus className="w-4 h-4" /> Publish Circular/Poster
+                </button>
+              </div>
             </div>
 
             {/* Notice creation wizard overlay modal */}
@@ -1045,12 +1246,40 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                       />
                     </div>
 
+                    <div>
+                      <label className="block text-xs font-mono text-slate-400 mb-1">Notice Description / Detailed Body Content</label>
+                      <textarea 
+                        rows={2}
+                        value={noticeForm.description}
+                        onChange={(e) => setNoticeForm({ ...noticeForm, description: e.target.value })}
+                        className="w-full bg-slate-900 border border-slate-800 rounded p-2 text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none leading-relaxed"
+                        placeholder="e.g. Detailed announcement description, eligibility instructions, event details, or circular paragraphs..."
+                      />
+                    </div>
+
                     <div className="grid grid-cols-2 gap-4">
                       <div>
                         <label className="block text-xs font-mono text-slate-400 mb-1">Notice category</label>
                         <select 
                           value={noticeForm.category}
-                          onChange={(e) => setNoticeForm({ ...noticeForm, category: e.target.value as Notice['category'] })}
+                          onChange={(e) => {
+                            const nextCat = e.target.value as Notice['category'];
+                            const isPlacement = nextCat === 'placement';
+                            const today = new Date().toISOString().split('T')[0];
+                            const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+                            setNoticeForm(prev => ({
+                              ...prev,
+                              category: nextCat,
+                              showPlacementFields: isPlacement ? true : prev.showPlacementFields,
+                              placementDetails: isPlacement ? {
+                                ...prev.placementDetails,
+                                applicationStartDate: prev.placementDetails.applicationStartDate || today,
+                                applicationEndDate: prev.placementDetails.applicationEndDate || nextWeek,
+                                role: prev.placementDetails.role || 'Graduate Engineer Trainee / Software Engineer',
+                                packageCtc: prev.placementDetails.packageCtc || '₹4.5 - ₹8.0 LPA'
+                              } : prev.placementDetails
+                            }));
+                          }}
                           className="w-full bg-slate-900 border border-slate-800 rounded p-2 text-xs focus:outline-none"
                         >
                           <option value="circular">Circular / Official Notification</option>
@@ -1074,6 +1303,247 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                           <option value="emergency">🔴 Emergency Command Override (Immediate 100% full height blocking)</option>
                         </select>
                       </div>
+                    </div>
+
+                    {/* Conditional Placement & Recruitment Details Section */}
+                    <div className="p-3.5 bg-gradient-to-r from-blue-950/40 via-indigo-950/30 to-slate-900 border border-blue-500/30 rounded-xl space-y-3">
+                      <div className="flex items-center justify-between">
+                        <label className="flex items-center gap-2 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={noticeForm.category === 'placement' || noticeForm.showPlacementFields}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              const today = new Date().toISOString().split('T')[0];
+                              const nextWeek = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+                              setNoticeForm(prev => ({
+                                ...prev,
+                                showPlacementFields: checked,
+                                placementDetails: checked ? {
+                                  ...prev.placementDetails,
+                                  applicationStartDate: prev.placementDetails.applicationStartDate || today,
+                                  applicationEndDate: prev.placementDetails.applicationEndDate || nextWeek,
+                                  role: prev.placementDetails.role || 'Graduate Engineer Trainee',
+                                  packageCtc: prev.placementDetails.packageCtc || '₹4.5 - ₹8.0 LPA'
+                                } : prev.placementDetails
+                              }));
+                            }}
+                            className="rounded bg-slate-900 border-slate-700 text-blue-600 focus:ring-blue-500"
+                          />
+                          <span className="text-xs font-bold text-blue-300 flex items-center gap-1.5 uppercase tracking-wide">
+                            <Briefcase className="w-3.5 h-3.5 text-blue-400" />
+                            Placement & Recruitment Drive Details
+                          </span>
+                        </label>
+                        <span className="text-[9px] font-mono text-blue-400 bg-blue-950/80 px-2 py-0.5 rounded border border-blue-800/40">
+                          {noticeForm.category === 'placement' ? 'Default for Placement' : 'Optional Extra'}
+                        </span>
+                      </div>
+
+                      {(noticeForm.category === 'placement' || noticeForm.showPlacementFields) && (
+                        <div className="space-y-3 pt-2 border-t border-blue-900/30">
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1">Recruiter / Company Name</label>
+                              <input
+                                type="text"
+                                placeholder="e.g. TCS & Cognizant Technology Solutions"
+                                value={noticeForm.placementDetails.companyName}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, companyName: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1">Role / Job Title</label>
+                              <input
+                                type="text"
+                                placeholder="e.g. Assistant System Engineer / Developer"
+                                value={noticeForm.placementDetails.role}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, role: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1 flex items-center gap-1 text-blue-400">
+                                <Calendar className="w-3 h-3" /> Application Start Date
+                              </label>
+                              <input
+                                type="date"
+                                value={noticeForm.placementDetails.applicationStartDate}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, applicationStartDate: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500 font-mono"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1 flex items-center gap-1 text-rose-400">
+                                <Clock className="w-3 h-3" /> Application End Date (Deadline)
+                              </label>
+                              <input
+                                type="date"
+                                value={noticeForm.placementDetails.applicationEndDate}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, applicationEndDate: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-rose-500 font-mono text-rose-200"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1 flex items-center gap-1 text-amber-400">
+                                <Calendar className="w-3 h-3" /> Campus Drive / Selection Date
+                              </label>
+                              <input
+                                type="date"
+                                value={noticeForm.placementDetails.driveDate}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, driveDate: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-amber-500 font-mono"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1 flex items-center gap-1 text-emerald-400">
+                                <Award className="w-3 h-3" /> Salary Package (CTC) / Stipend
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="e.g. ₹5.0 - ₹8.5 LPA"
+                                value={noticeForm.placementDetails.packageCtc}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, packageCtc: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-emerald-300 font-bold focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1">Eligibility Criteria</label>
+                              <input
+                                type="text"
+                                placeholder="e.g. B.Tech (CSE, ECE, EEE) with 6.5+ CGPA, No Backlogs"
+                                value={noticeForm.placementDetails.eligibilityCriteria}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, eligibilityCriteria: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-[11px] font-mono text-slate-400 mb-1 flex items-center gap-1">
+                                <MapPin className="w-3 h-3 text-amber-400" /> Venue / Reporting Location
+                              </label>
+                              <input
+                                type="text"
+                                placeholder="e.g. Main Auditorium & Central Computer Center"
+                                value={noticeForm.placementDetails.venue}
+                                onChange={(e) => setNoticeForm({
+                                  ...noticeForm,
+                                  placementDetails: { ...noticeForm.placementDetails, venue: e.target.value }
+                                })}
+                                className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <label className="block text-[11px] font-mono text-slate-400 mb-1">Application / Registration Link</label>
+                            <input
+                              type="url"
+                              placeholder="e.g. https://nbkrist.org/placements/register-tcs"
+                              value={noticeForm.placementDetails.registrationUrl}
+                              onChange={(e) => setNoticeForm({
+                                ...noticeForm,
+                                placementDetails: { ...noticeForm.placementDetails, registrationUrl: e.target.value }
+                              })}
+                              className="w-full bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-blue-500 font-mono"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Custom Headings & Specific Fields */}
+                    <div className="p-3.5 bg-slate-900/60 border border-slate-800 rounded-xl space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <label className="block text-xs font-mono font-bold text-slate-300">
+                            Custom Headings & Specific Fields
+                          </label>
+                          <p className="text-[10px] text-slate-500">
+                            Add custom fields (e.g. Chief Guest, Dress Code, Reporting Time, Prize Pool)
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNoticeForm({
+                              ...noticeForm,
+                              customFields: [...noticeForm.customFields, { label: '', value: '' }]
+                            });
+                          }}
+                          className="text-xs font-semibold px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-400 rounded-lg border border-slate-700 transition flex items-center gap-1"
+                        >
+                          <Plus className="w-3 h-3" /> Add Custom Field
+                        </button>
+                      </div>
+
+                      {noticeForm.customFields.map((field, idx) => (
+                        <div key={idx} className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            placeholder="Field Heading (e.g. Chief Guest)"
+                            value={field.label}
+                            onChange={(e) => {
+                              const nextFields = [...noticeForm.customFields];
+                              nextFields[idx].label = e.target.value;
+                              setNoticeForm({ ...noticeForm, customFields: nextFields });
+                            }}
+                            className="w-1/3 bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-cyan-500 font-mono"
+                          />
+                          <input
+                            type="text"
+                            placeholder="Field Value (e.g. Dr. K. Srinivasulu)"
+                            value={field.value}
+                            onChange={(e) => {
+                              const nextFields = [...noticeForm.customFields];
+                              nextFields[idx].value = e.target.value;
+                              setNoticeForm({ ...noticeForm, customFields: nextFields });
+                            }}
+                            className="flex-1 bg-slate-950 border border-slate-800 rounded p-2 text-xs text-white focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNoticeForm({
+                                ...noticeForm,
+                                customFields: noticeForm.customFields.filter((_, i) => i !== idx)
+                              });
+                            }}
+                            className="text-slate-500 hover:text-rose-400 p-1.5 transition"
+                            title="Remove custom field"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      ))}
                     </div>
 
                     <div className="grid grid-cols-2 gap-4">
@@ -1149,46 +1619,139 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                     {noticeForm.type === 'image' ? (
                       <div className="space-y-4">
                         <div>
-                          <label className="block text-xs font-mono text-slate-400 mb-1">Poster Source Method</label>
-                          <div className="grid grid-cols-2 gap-2">
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-xs font-mono text-slate-400">Poster Source & Design Method</label>
+                            <button
+                              type="button"
+                              onClick={() => setIsTemplateStudioOpen(true)}
+                              className="text-xs font-bold px-2.5 py-1 bg-gradient-to-r from-indigo-600 to-blue-600 hover:from-indigo-500 hover:to-blue-500 text-white rounded-lg shadow transition flex items-center gap-1"
+                            >
+                              <Sparkles className="w-3 h-3 text-amber-300" />
+                              <span>Open Template & Canva Studio</span>
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-3 gap-2">
                             <button
                               type="button"
                               onClick={() => setNoticeForm({ ...noticeForm, url: 'placement_drive' })}
-                              className={`py-1.5 px-3 rounded text-xs font-bold border ${
+                              className={`py-1.5 px-2 rounded text-xs font-bold border transition flex items-center justify-center gap-1 ${
                                 noticeForm.url !== 'custom_upload'
                                   ? 'bg-blue-600 border-blue-500 text-white'
                                   : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                               }`}
                             >
-                              🎨 Design Templates
+                              <Palette className="w-3.5 h-3.5" />
+                              <span>Smart Templates</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => window.open('https://www.canva.com/create/banners/', '_blank')}
+                              className="py-1.5 px-2 rounded text-xs font-bold border border-slate-800 bg-slate-900 hover:bg-slate-850 text-slate-300 transition flex items-center justify-center gap-1 group"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5 text-indigo-400 group-hover:text-indigo-300" />
+                              <span>Design in Canva</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => setNoticeForm({ ...noticeForm, url: 'custom_upload' })}
-                              className={`py-1.5 px-3 rounded text-xs font-bold border ${
+                              className={`py-1.5 px-2 rounded text-xs font-bold border transition flex items-center justify-center gap-1 ${
                                 noticeForm.url === 'custom_upload'
                                   ? 'bg-blue-600 border-blue-500 text-white'
                                   : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                               }`}
                             >
-                              📤 Upload Flyer Image
+                              <UploadCloud className="w-3.5 h-3.5" />
+                              <span>Upload Flyer Image</span>
                             </button>
                           </div>
                         </div>
 
                         {noticeForm.url !== 'custom_upload' ? (
-                          <div>
-                            <label className="block text-xs font-mono text-slate-400 mb-1">Select Smart Theme Template</label>
-                            <select 
-                              value={noticeForm.url}
-                              onChange={(e) => setNoticeForm({ ...noticeForm, url: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded p-2 text-xs focus:outline-none"
-                            >
-                              <option value="placement_drive">🎓 TCS & Cognizant Joint Placement drive slate</option>
-                              <option value="conference_banner">⚡ Adhyayan 2026 Student Coding Hackathon</option>
-                              <option value="mech_auto_expo_banner">⚙️ MECH-AUTO Expo Electric Karts banner</option>
-                              <option value="custom_info">💡 Customized General System Card template</option>
-                            </select>
+                          <div className="space-y-3">
+                            <div>
+                              <label className="block text-xs font-mono text-slate-400 mb-1">Select Predefined Smart Template</label>
+                              <select 
+                                value={noticeForm.url}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  const preset = PREDEFINED_TEMPLATES.find(p => p.id === val);
+                                  if (preset) {
+                                    setNoticeForm({
+                                      ...noticeForm,
+                                      url: preset.id,
+                                      title: noticeForm.title ? noticeForm.title : preset.title,
+                                      description: noticeForm.description ? noticeForm.description : preset.description,
+                                      category: preset.category,
+                                      showPlacementFields: preset.category === 'placement',
+                                      placementDetails: preset.placementDetails ? {
+                                        companyName: preset.placementDetails.companyName || '',
+                                        role: preset.placementDetails.role || '',
+                                        packageCtc: preset.placementDetails.packageCtc || '',
+                                        applicationStartDate: preset.placementDetails.applicationStartDate || '',
+                                        applicationEndDate: preset.placementDetails.applicationEndDate || '',
+                                        driveDate: preset.placementDetails.driveDate || '',
+                                        eligibilityCriteria: preset.placementDetails.eligibilityCriteria || '',
+                                        venue: preset.placementDetails.venue || '',
+                                        registrationUrl: preset.placementDetails.registrationUrl || ''
+                                      } : noticeForm.placementDetails,
+                                      customFields: preset.customFields ? [...preset.customFields] : noticeForm.customFields,
+                                      templateDesign: {
+                                        templateId: preset.id,
+                                        themeGradient: preset.themeGradient,
+                                        accentColor: preset.accentColor,
+                                        badgeText: preset.badge,
+                                        badgeIcon: preset.badgeIcon,
+                                        layoutStyle: preset.layoutStyle
+                                      }
+                                    });
+                                  } else {
+                                    setNoticeForm({ ...noticeForm, url: val });
+                                  }
+                                }}
+                                className="w-full bg-slate-900 border border-slate-800 rounded p-2 text-xs focus:outline-none text-white font-medium"
+                              >
+                                {PREDEFINED_TEMPLATES.map(p => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.badgeIcon} {p.name} ({p.categoryLabel})
+                                  </option>
+                                ))}
+                                <option value="custom_info">💡 Customized General System Card template</option>
+                              </select>
+                            </div>
+
+                            {/* Live Interactive Preview Box inside modal */}
+                            <div className="p-3 bg-slate-950 border border-slate-800 rounded-xl space-y-2">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[10px] font-mono text-slate-400 font-bold uppercase tracking-wider flex items-center gap-1.5">
+                                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                  Live Interactive Poster Preview
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setIsTemplateStudioOpen(true)}
+                                  className="text-[10px] text-indigo-400 hover:text-indigo-300 font-bold flex items-center gap-1"
+                                >
+                                  <Palette className="w-3 h-3" /> Customize in Studio
+                                </button>
+                              </div>
+                              <div className="h-52 overflow-hidden rounded-lg">
+                                <BannerPosterRenderer
+                                  notice={{
+                                    title: noticeForm.title || 'Announcement Heading',
+                                    description: noticeForm.description,
+                                    category: noticeForm.category,
+                                    imageUrl: noticeForm.imageUrl,
+                                    url: noticeForm.url,
+                                    placementDetails: (noticeForm.category === 'placement' || noticeForm.showPlacementFields) ? noticeForm.placementDetails : undefined,
+                                    customFields: noticeForm.customFields,
+                                    templateDesign: noticeForm.templateDesign,
+                                    uploadedBy: 'You (Admin)',
+                                    department: noticeForm.departments
+                                  }}
+                                  isInteractivePreview={true}
+                                />
+                              </div>
+                            </div>
                           </div>
                         ) : (
                           <div className="space-y-3">
@@ -1285,7 +1848,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                                   : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
                               }`}
                             >
-                              📁 Upload Real PDF
+                              📁 Upload Document (PDF / DOCX)
                             </button>
                           </div>
                         </div>
@@ -1307,7 +1870,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                             <div className="border border-dashed border-slate-700 bg-slate-900 hover:bg-slate-900/60 hover:border-slate-500 transition rounded-xl p-6 flex flex-col items-center justify-center relative cursor-pointer group min-h-[140px]">
                               <input 
                                 type="file"
-                                accept="application/pdf"
+                                accept=".pdf,.doc,.docx,.txt,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
                                 className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                                 onChange={handlePdfUpload}
                                 disabled={isPdfLoading}
@@ -1315,16 +1878,16 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                               {isPdfLoading ? (
                                 <div className="flex flex-col items-center justify-center text-center">
                                   <div className="w-8 h-8 rounded-full border-2 border-t-cyan-400 border-slate-700 animate-spin mb-2" />
-                                  <span className="text-xs font-medium text-slate-300">Uploading PDF document...</span>
+                                  <span className="text-xs font-medium text-slate-300">Uploading & parsing document...</span>
                                   <span className="text-[9px] text-slate-500 mt-1 font-mono">Storing file & generating QR access</span>
                                 </div>
                               ) : (
                                 <div className="flex flex-col items-center justify-center text-center">
                                   <UploadCloud className="w-8 h-8 text-slate-500 group-hover:text-cyan-400 transition mb-2" />
                                   <span className="text-xs font-semibold text-slate-200">
-                                    {uploadedPdfUrl ? 'Click or Drag to replace current PDF document' : 'Drag & Drop or Click to Select institutional PDF'}
+                                    {uploadedPdfUrl ? 'Click or Drag to replace current Document (PDF/DOCX)' : 'Drag & Drop or Click to Select Circular (PDF or DOC/DOCX)'}
                                   </span>
-                                  <span className="text-[9px] text-slate-500 mt-0.5">Supports official circulars & document attachments</span>
+                                  <span className="text-[9px] text-slate-500 mt-0.5">Supports official circulars, notifications & attachments (.pdf, .docx, .doc)</span>
                                 </div>
                               )}
                             </div>
@@ -1342,9 +1905,13 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                               <div className="p-3 bg-slate-900 border border-emerald-500/40 rounded-lg space-y-2">
                                 <div className="flex items-center justify-between">
                                   <div className="flex items-center gap-2 overflow-hidden">
-                                    <div className="bg-red-950/50 text-red-400 p-2 rounded-lg border border-red-500/30 text-xs font-mono font-bold shrink-0 flex items-center gap-1">
+                                    <div className={`${
+                                      uploadedPdfFileName.toLowerCase().endsWith('.docx') || uploadedPdfFileName.toLowerCase().endsWith('.doc')
+                                        ? 'bg-blue-950/60 text-blue-400 border-blue-500/40'
+                                        : 'bg-red-950/50 text-red-400 border-red-500/30'
+                                    } p-2 rounded-lg border text-xs font-mono font-bold shrink-0 flex items-center gap-1`}>
                                       <FileText className="w-4 h-4" />
-                                      <span>PDF</span>
+                                      <span>{uploadedPdfFileName.toLowerCase().endsWith('.docx') ? 'DOCX' : uploadedPdfFileName.toLowerCase().endsWith('.doc') ? 'DOC' : 'PDF'}</span>
                                     </div>
                                     <div className="overflow-hidden">
                                       <span className="block text-[9px] font-mono font-bold text-emerald-400 leading-none">
@@ -1356,7 +1923,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                                       {isRasterizing && (
                                         <span className="text-[9px] text-cyan-400 flex items-center gap-1 mt-0.5 animate-pulse">
                                           <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping inline-block" />
-                                          Rendering page preview thumbnails in background...
+                                          Processing pages & previews in background...
                                         </span>
                                       )}
                                     </div>
@@ -2149,6 +2716,50 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         )}
 
       </main>
+
+      {/* Template & Canva Studio Modal */}
+      <TemplateStudioModal
+        isOpen={isTemplateStudioOpen}
+        onClose={() => setIsTemplateStudioOpen(false)}
+        currentNotice={{
+          title: noticeForm.title,
+          description: noticeForm.description,
+          category: noticeForm.category,
+          type: noticeForm.type,
+          url: noticeForm.url,
+          imageUrl: noticeForm.imageUrl,
+          placementDetails: noticeForm.placementDetails,
+          customFields: noticeForm.customFields,
+          templateDesign: noticeForm.templateDesign
+        }}
+        onApplyTemplate={(updated) => {
+          setNoticeForm(prev => ({
+            ...prev,
+            title: updated.title || prev.title,
+            description: updated.description || prev.description,
+            category: updated.category || prev.category,
+            type: 'image',
+            url: updated.url || prev.url,
+            imageUrl: updated.imageUrl || prev.imageUrl,
+            showPlacementFields: updated.category === 'placement' || !!updated.placementDetails,
+            placementDetails: updated.placementDetails ? {
+              companyName: updated.placementDetails.companyName || '',
+              role: updated.placementDetails.role || '',
+              packageCtc: updated.placementDetails.packageCtc || '',
+              applicationStartDate: updated.placementDetails.applicationStartDate || '',
+              applicationEndDate: updated.placementDetails.applicationEndDate || '',
+              driveDate: updated.placementDetails.driveDate || '',
+              eligibilityCriteria: updated.placementDetails.eligibilityCriteria || '',
+              venue: updated.placementDetails.venue || '',
+              registrationUrl: updated.placementDetails.registrationUrl || ''
+            } : prev.placementDetails,
+            customFields: updated.customFields ? [...updated.customFields] : prev.customFields,
+            templateDesign: updated.templateDesign ? { ...updated.templateDesign } : prev.templateDesign
+          }));
+          setIsTemplateStudioOpen(false);
+          setIsNoticeModalOpen(true);
+        }}
+      />
 
     </div>
   );

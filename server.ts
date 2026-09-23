@@ -7,6 +7,7 @@ import dotenv from "dotenv";
 import multer from "multer";
 import fs from "fs";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { GoogleGenAI } from "@google/genai";
 
 dotenv.config();
 
@@ -51,6 +52,11 @@ const upload = multer({
   fileFilter: (_req, file, cb) => {
     const allowedMimeTypes = [
       "application/pdf",
+      "application/msword",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.ms-word",
+      "text/plain",
+      "application/octet-stream",
       "image/jpeg",
       "image/jpg",
       "image/png",
@@ -58,7 +64,8 @@ const upload = multer({
       "image/gif",
       "image/svg+xml",
     ];
-    if (allowedMimeTypes.includes(file.mimetype.toLowerCase())) {
+    const isDocExtension = file.originalname?.match(/\.(pdf|docx?|doc|txt|jpe?g|png|webp|gif|svg)$/i);
+    if (allowedMimeTypes.includes(file.mimetype.toLowerCase()) || isDocExtension) {
       cb(null, true);
     } else {
       cb(new Error("INVALID_MIME_TYPE"));
@@ -297,10 +304,451 @@ async function startServer() {
     return res.json(report);
   });
 
-  // Telegram Notice Bot Route (Kept Backend-Only, Never Exposes BOT_TOKEN)
+  // Helper: Verify if a URL is a publicly accessible HTTPS URL
+  function isValidPublicHttpsUrl(url?: string | null): boolean {
+    if (!url || typeof url !== "string") return false;
+    const trimmed = url.trim();
+    const lower = trimmed.toLowerCase();
+    if (!lower.startsWith("https://")) return false;
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(trimmed)) return false;
+    if (/^https?:\/\/(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?(\/|$)/i.test(trimmed)) return false;
+    if (lower.startsWith("blob:") || lower.startsWith("data:") || lower.startsWith("file:")) return false;
+    try {
+      const parsed = new URL(trimmed);
+      return parsed.protocol === "https:" && Boolean(parsed.hostname && parsed.hostname.includes(".") && !parsed.hostname.endsWith(".localhost"));
+    } catch {
+      return false;
+    }
+  }
+
+  // Helper: Determine the active public base URL for public links and QR codes
+  function getPublicBaseUrl(req?: express.Request): string {
+    // 1. Prioritize configured public APP_URL environment variable if valid HTTPS
+    if (process.env.APP_URL && isValidPublicHttpsUrl(process.env.APP_URL)) {
+      return process.env.APP_URL.replace(/\/+$/, "");
+    }
+
+    // 2. Derive from incoming request headers if accessed through a public domain
+    if (req) {
+      const forwardedHost = req.headers["x-forwarded-host"] as string;
+      const host = forwardedHost || req.get("host") || "";
+      const forwardedProto = req.headers["x-forwarded-proto"] as string;
+      const isHttps = (forwardedProto && forwardedProto.toLowerCase().includes("https")) || req.secure;
+
+      if (host && !host.includes("localhost") && !host.includes("127.0.0.1") && !host.includes("0.0.0.0")) {
+        const proto = isHttps ? "https" : "http";
+        return `${proto}://${host}`.replace(/\/+$/, "");
+      }
+    }
+
+    // 3. Fallback to production cloud host or default deployment URL
+    return "https://nbkrist-smart-notice-board.onrender.com";
+  }
+
+  // Helper: Fetch image data as base64 for Gemini Multimodal Analysis
+  async function fetchImageBase64(imageUrl: string): Promise<{ mimeType: string; data: string } | null> {
+    try {
+      if (!imageUrl || typeof imageUrl !== "string") return null;
+
+      // Check if it's a locally stored upload file
+      if (imageUrl.startsWith("/uploads/") || imageUrl.includes("/uploads/")) {
+        const fileName = path.basename(imageUrl);
+        const possiblePaths = [
+          path.join(process.cwd(), "public", "uploads", fileName),
+          path.join(process.cwd(), "dist", "uploads", fileName),
+        ];
+        for (const p of possiblePaths) {
+          if (fs.existsSync(p)) {
+            const buf = fs.readFileSync(p);
+            const ext = path.extname(fileName).toLowerCase();
+            const mimeType = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg";
+            return { mimeType, data: buf.toString("base64") };
+          }
+        }
+      }
+
+      // If remote HTTP/HTTPS image
+      if (imageUrl.startsWith("http://") || imageUrl.startsWith("https://")) {
+        const res = await fetch(imageUrl, { signal: AbortSignal.timeout(4000) });
+        if (res.ok) {
+          const arrayBuf = await res.arrayBuffer();
+          const mimeType = res.headers.get("content-type") || "image/jpeg";
+          return { mimeType, data: Buffer.from(arrayBuf).toString("base64") };
+        }
+      }
+    } catch (err: any) {
+      console.warn("[TELEGRAM AI] Image fetch for AI analysis skipped:", err?.message || err);
+    }
+    return null;
+  }
+
+  // Helper: Fetch PDF document buffer as base64 for Gemini Multimodal Analysis
+  async function fetchPdfBase64(pdfUrl: string): Promise<{ mimeType: string; data: string } | null> {
+    try {
+      if (!pdfUrl || typeof pdfUrl !== "string") return null;
+
+      // 1. Check local file on disk in public/uploads or dist/uploads
+      const fileName = path.basename(pdfUrl);
+      const possiblePaths = [
+        path.join(process.cwd(), "public", "uploads", fileName),
+        path.join(process.cwd(), "dist", "uploads", fileName),
+      ];
+      for (const p of possiblePaths) {
+        if (fs.existsSync(p)) {
+          const buf = fs.readFileSync(p);
+          // Limit to 15MB for Gemini inline payload
+          if (buf.length <= 15 * 1024 * 1024) {
+            return { mimeType: "application/pdf", data: buf.toString("base64") };
+          }
+        }
+      }
+
+      // 2. If remote HTTPS URL, fetch safely with timeout
+      if (pdfUrl.startsWith("https://")) {
+        const res = await fetch(pdfUrl, { signal: AbortSignal.timeout(6000) });
+        if (res.ok) {
+          const arrayBuf = await res.arrayBuffer();
+          const buf = Buffer.from(arrayBuf);
+          if (buf.length <= 15 * 1024 * 1024) {
+            return { mimeType: "application/pdf", data: buf.toString("base64") };
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn("[TELEGRAM AI] PDF fetch for multimodal analysis skipped:", err?.message || err);
+    }
+    return null;
+  }
+
+  interface StructuredNoticeSummary {
+    title: string;
+    summary: string;
+    keyDetails: string[];
+    date: string | null;
+    time: string | null;
+    venue: string | null;
+    department: string | null;
+    registration: string | null;
+    links: string[];
+    category: string | null;
+    contentType: "pdf" | "image" | "text" | "mixed";
+  }
+
+  // Failsafe Rule-Based Fallback Summary Generator (Zero AI Dependency)
+  function createSafeFallbackSummary(payload: any): StructuredNoticeSummary {
+    const title = (payload.title || "Official Announcement").trim();
+    const rawDescription = (payload.description || payload.customContent || "").trim();
+    const keyDetails: string[] = [];
+
+    if (payload.placementDetails) {
+      const p = payload.placementDetails;
+      if (p.companyName) keyDetails.push(`Company: ${p.companyName}`);
+      if (p.jobRole) keyDetails.push(`Job Role: ${p.jobRole}`);
+      if (p.salaryPackage) keyDetails.push(`Package: ${p.salaryPackage}`);
+      if (p.eligibilityCriteria) keyDetails.push(`Eligibility: ${p.eligibilityCriteria}`);
+      if (p.applicationEndDate) keyDetails.push(`Application Deadline: ${p.applicationEndDate}`);
+      if (p.driveDate) keyDetails.push(`Drive Date: ${p.driveDate}`);
+      if (p.driveVenue) keyDetails.push(`Drive Venue: ${p.driveVenue}`);
+    }
+
+    if (payload.customFields && Array.isArray(payload.customFields)) {
+      for (const f of payload.customFields) {
+        if (f?.label && f?.value) {
+          keyDetails.push(`${f.label}: ${f.value}`);
+        }
+      }
+    }
+
+    if (payload.priority && payload.priority !== "normal") {
+      keyDetails.push(`Priority: ${payload.priority.toUpperCase()}`);
+    }
+
+    if (payload.pdfPages && Array.isArray(payload.pdfPages)) {
+      for (const page of payload.pdfPages) {
+        if (page?.content && Array.isArray(page.content)) {
+          for (const line of page.content) {
+            if (line && line.length > 5 && line.length < 120 && keyDetails.length < 5) {
+              keyDetails.push(line.trim());
+            }
+          }
+        }
+      }
+    }
+
+    const summary = rawDescription && rawDescription !== title
+      ? rawDescription
+      : `Official institutional notification published for ${payload.department || "all"} students and faculty. Please review the notice details below.`;
+
+    const links: string[] = [];
+    if (payload.pdfUrl && isValidPublicHttpsUrl(payload.pdfUrl)) {
+      links.push(payload.pdfUrl);
+    }
+    if (payload.placementDetails?.registrationUrl) {
+      links.push(payload.placementDetails.registrationUrl);
+    }
+    if (payload.url && isValidPublicHttpsUrl(payload.url) && !links.includes(payload.url)) {
+      links.push(payload.url);
+    }
+
+    const contentType = payload.pdfUrl
+      ? (payload.imageUrl ? "mixed" : "pdf")
+      : (payload.imageUrl ? "image" : "text");
+
+    return {
+      title,
+      summary,
+      keyDetails: keyDetails.slice(0, 5),
+      date: payload.date || payload.placementDetails?.driveDate || null,
+      time: payload.time || null,
+      venue: payload.venue || payload.placementDetails?.driveVenue || null,
+      department: payload.department || null,
+      registration: payload.placementDetails?.registrationUrl || payload.registration || null,
+      links,
+      category: payload.category || null,
+      contentType,
+    };
+  }
+
+  // Analyze notice content using Gemini Generative AI (Backend-Only)
+  // AI summarizes and extracts key details; AI NEVER controls or alters the PDF URL.
+  async function analyzeNoticeWithGemini(
+    payload: any,
+    imageInlineData: { mimeType: string; data: string } | null,
+    pdfInlineData: { mimeType: string; data: string } | null = null
+  ): Promise<StructuredNoticeSummary | null> {
+    const apiKey = process.env.AI_API_KEY || process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return null;
+    }
+
+    const modelName = process.env.AI_MODEL || "gemini-3.8-flash";
+    const ai = new GoogleGenAI({ apiKey });
+
+    // Gather all notice textual context
+    const textParts: string[] = [];
+    textParts.push(`ORIGINAL NOTICE TITLE: ${payload.title || "Announcement"}`);
+    if (payload.department) textParts.push(`DEPARTMENT: ${payload.department}`);
+    if (payload.category) textParts.push(`CATEGORY: ${payload.category}`);
+    if (payload.priority) textParts.push(`PRIORITY: ${payload.priority}`);
+    if (payload.description) textParts.push(`DESCRIPTION: ${payload.description}`);
+    if (payload.customContent) textParts.push(`CUSTOM CONTENT: ${payload.customContent}`);
+
+    if (payload.placementDetails) {
+      textParts.push(`PLACEMENT DETAILS: ${JSON.stringify(payload.placementDetails)}`);
+    }
+    if (payload.customFields && payload.customFields.length > 0) {
+      textParts.push(`CUSTOM FIELDS: ${JSON.stringify(payload.customFields)}`);
+    }
+    if (payload.pdfPages && Array.isArray(payload.pdfPages)) {
+      const pageTexts = payload.pdfPages.map((p: any) => p.content?.join(" ")).filter(Boolean);
+      if (pageTexts.length > 0) {
+        textParts.push(`DOCUMENT EXTRACTED TEXT: ${pageTexts.join("\n")}`);
+      }
+    }
+
+    const systemInstruction = `You are the official institutional notice analyst for NBKR Institute of Science and Technology (NBKRIST).
+Analyze the official notice content (and any attached flyer/poster image or PDF circular) to generate a professional, concise summary for the NBKRIST Telegram broadcast channel.
+
+CRITICAL CONTENT-PRESERVATION RULES (STRICTLY ENFORCED):
+1. DO NOT change, invent, remove, or contradict ANY factual information provided in the notice.
+2. The following MUST remain EXACTLY as contained in the source wherever applicable:
+   - Notice title/headline (MUST PRESERVE VERBATIM - DO NOT REWRITE OR SUBSTITUTE)
+   - Event name & Organization/Company name
+   - Department name
+   - Dates, Days, Times
+   - Venue / Location
+   - Registration details & Registration links
+   - Contact information, phone numbers, emails
+   - Names & Designations
+   - Deadlines & Fees
+   - Eligibility criteria
+   - Numbers, codes, IDs, or reference information
+3. NO HALLUCINATION:
+   - DO NOT invent missing information.
+   - DO NOT guess dates, locations, contact details, URLs, or deadlines.
+   - If a field is not present in the source, set it to null.
+4. PROPER NAMES AND INSTITUTION ENTITIES:
+   - When an institution name or proper entity is present (e.g., "N.B.K.R. Institute of Science & Technology (Autonomous)", "Tata Consultancy Services"), preserve it as a single coherent entity.
+   - DO NOT split words or acronyms of a proper name into separate bullet points.
+5. NO PDF URLS IN AI OUTPUT:
+   - DO NOT generate, guess, format, or return any PDF URL. The backend manages all document URLs separately.
+6. TARGET LENGTH:
+   - Summary brief: 2 to 4 clear sentences.
+   - Key Details: 3 to 6 bullet points preserving important facts.
+
+Respond ONLY with valid JSON matching this schema:
+{
+  "title": "exact original title verbatim without rewriting",
+  "summary": "2-4 sentence brief explaining what is happening, who it is for, and key action required",
+  "keyDetails": ["important detail 1", "important detail 2", "important detail 3"],
+  "date": "exact date string from source or null",
+  "time": "exact time string from source or null",
+  "venue": "exact venue from source or null",
+  "department": "department name from source or null",
+  "registration": "exact registration info or null",
+  "category": "circular | exam | event | placement | sports | holiday | tender"
+}`;
+
+    const contents: any[] = [];
+    if (imageInlineData) {
+      contents.push({
+        inlineData: {
+          mimeType: imageInlineData.mimeType,
+          data: imageInlineData.data,
+        },
+      });
+    }
+    if (pdfInlineData) {
+      contents.push({
+        inlineData: {
+          mimeType: pdfInlineData.mimeType,
+          data: pdfInlineData.data,
+        },
+      });
+    }
+    contents.push({
+      text: `${systemInstruction}\n\n--- NOTICE SOURCE CONTENT ---\n${textParts.join("\n\n")}`,
+    });
+
+    const responsePromise = ai.models.generateContent({
+      model: modelName,
+      contents,
+      config: {
+        responseMimeType: "application/json",
+        temperature: 0.1,
+      },
+    });
+
+    const timeoutPromise = new Promise<null>((_, reject) =>
+      setTimeout(() => reject(new Error("AI analysis timeout (8s)")), 8000)
+    );
+
+    try {
+      const res = await Promise.race([responsePromise, timeoutPromise]) as any;
+      if (!res?.text) return null;
+
+      const parsed = JSON.parse(res.text.trim());
+      if (!parsed || typeof parsed !== "object") return null;
+
+      // Strictly preserve admin's title verbatim
+      parsed.title = payload.title || parsed.title;
+
+      if (!Array.isArray(parsed.keyDetails)) {
+        parsed.keyDetails = parsed.keyDetails ? [String(parsed.keyDetails)] : [];
+      }
+
+      const contentType = payload.pdfUrl ? (payload.imageUrl ? "mixed" : "pdf") : (payload.imageUrl ? "image" : "text");
+      parsed.contentType = contentType;
+
+      return parsed as StructuredNoticeSummary;
+    } catch (parseOrAiErr: any) {
+      console.warn("[TELEGRAM AI] Generation or parsing error, fallback activated:", parseOrAiErr?.message || parseOrAiErr);
+      return null;
+    }
+  }
+
+  // Build the Telegram message adhering strictly to institutional formatting
+  function buildTelegramMessage(
+    data: StructuredNoticeSummary,
+    payload: any
+  ): string {
+    const parts: string[] = [];
+
+    // 1. Header with Original Title Verbatim
+    const cleanTitle = (payload.title || data.title || "Official Announcement").trim();
+    parts.push(`📢 *${cleanTitle}*`);
+    parts.push("");
+
+    // 2. AI-Generated Brief Summary
+    if (data.summary && data.summary.trim()) {
+      parts.push(data.summary.trim());
+      parts.push("");
+    }
+
+    // 3. Key Details Bullet Points
+    if (data.keyDetails && data.keyDetails.length > 0) {
+      parts.push("📌 *Key Details:*");
+      for (const detail of data.keyDetails) {
+        const cleanDetail = detail.replace(/^[•\-\*]\s*/, "").trim();
+        if (cleanDetail) {
+          parts.push(`• ${cleanDetail}`);
+        }
+      }
+      parts.push("");
+    }
+
+    // 4. Specific Meta Fields (Only if present!)
+    const metaLines: string[] = [];
+    const dateVal = data.date || payload.date || payload.placementDetails?.driveDate;
+    if (dateVal && typeof dateVal === "string" && dateVal.trim()) {
+      metaLines.push(`📅 *Date:* ${dateVal.trim()}`);
+    }
+
+    const timeVal = data.time || payload.time;
+    if (timeVal && typeof timeVal === "string" && timeVal.trim()) {
+      metaLines.push(`⏰ *Time:* ${timeVal.trim()}`);
+    }
+
+    const venueVal = data.venue || payload.venue || payload.placementDetails?.driveVenue;
+    if (venueVal && typeof venueVal === "string" && venueVal.trim()) {
+      metaLines.push(`📍 *Venue:* ${venueVal.trim()}`);
+    }
+
+    const deptVal = data.department || payload.department;
+    if (deptVal && typeof deptVal === "string" && deptVal.trim() && deptVal !== "ALL") {
+      metaLines.push(`🏢 *Department:* ${deptVal.trim()}`);
+    }
+
+    if (metaLines.length > 0) {
+      parts.push(...metaLines);
+      parts.push("");
+    }
+
+    // 5. Registration Link if present
+    const registrationUrl = payload.placementDetails?.registrationUrl || data.registration || payload.registration;
+    if (registrationUrl && typeof registrationUrl === "string" && registrationUrl.startsWith("http")) {
+      parts.push("🔗 *Registration Link:*");
+      parts.push(registrationUrl.trim());
+      parts.push("");
+    }
+
+    // 6. Backend-Supplied Trusted Public PDF URL
+    const publicPdfUrl = payload.pdfUrl && isValidPublicHttpsUrl(payload.pdfUrl)
+      ? payload.pdfUrl.trim()
+      : null;
+
+    if (publicPdfUrl) {
+      parts.push("📄 *Official PDF:*");
+      parts.push(publicPdfUrl);
+      parts.push("");
+    }
+
+    // 7. Category and Department Hashtags
+    const hashtags: string[] = ["#NBKRIST"];
+    const category = payload.category || data.category;
+    if (category) {
+      const cleanCat = String(category).replace(/[^a-zA-Z0-9]/g, "");
+      if (cleanCat) {
+        hashtags.push(`#${cleanCat.charAt(0).toUpperCase() + cleanCat.slice(1)}`);
+      }
+    }
+    const dept = payload.department || data.department;
+    if (dept && dept !== "ALL") {
+      const cleanDept = String(dept).replace(/[^a-zA-Z0-9]/g, "");
+      if (cleanDept) {
+        hashtags.push(`#${cleanDept}`);
+      }
+    }
+    parts.push(hashtags.join("\n"));
+
+    return parts.join("\n").trim();
+  }
+
+  // Telegram Notice Bot Route with AI Analysis, Trusted Supabase PDF URL, and Document Attachment
+  // Kept 100% Backend-Only, Never Exposes BOT_TOKEN or AI Keys
   app.post("/telegram/send", async (req, res) => {
     try {
-      const { chatId, title, description, department, priority } = req.body;
+      const { chatId } = req.body;
       const botToken = process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN;
 
       if (!botToken) {
@@ -311,38 +759,227 @@ async function startServer() {
         });
       }
 
-      const message = `
-📢 *NBKRIST Smart Notice Board*
+      // Step 1: Content Type and Safe Diagnostic Logging
+      console.log("[TELEGRAM] Notice received");
+      const isPdfNotice = req.body.type === "pdf" || Boolean(req.body.pdfUrl) || (Array.isArray(req.body.pdfPages) && req.body.pdfPages.length > 0);
+      const isImageNotice = Boolean(req.body.imageUrl);
+      const contentType: "pdf" | "image" | "mixed" | "text" = isPdfNotice && isImageNotice
+        ? "mixed"
+        : isPdfNotice
+        ? "pdf"
+        : isImageNotice
+        ? "image"
+        : "text";
+      console.log(`[TELEGRAM] Content type: ${contentType}`);
 
-🏫 Department: ${department || "ALL"}
+      // Step 2: Validate and Resolve Trusted PDF URL
+      let rawPdfUrl = req.body.pdfUrl || (req.body.type === "pdf" ? req.body.url : null);
+      let trustedPdfUrl: string | null = null;
 
-📌 Title:
-${title || "Announcement"}
+      if (rawPdfUrl && typeof rawPdfUrl === "string") {
+        const trimmed = rawPdfUrl.trim();
+        if (isValidPublicHttpsUrl(trimmed)) {
+          trustedPdfUrl = trimmed;
+        } else if (trimmed.includes("/uploads/") || trimmed.includes("/api/docs/public/")) {
+          // Resolve relative or local path to active public HTTPS proxy URL
+          const publicBase = getPublicBaseUrl(req);
+          const fileName = path.basename(trimmed);
+          const candidateUrl = `${publicBase}/api/docs/public/${fileName}`;
+          if (isValidPublicHttpsUrl(candidateUrl)) {
+            trustedPdfUrl = candidateUrl;
+          }
+        }
+      }
 
-📝 Description:
-${description || title || "Notice published to campus displays."}
+      const hasPdfUrl = Boolean(trustedPdfUrl && isValidPublicHttpsUrl(trustedPdfUrl));
+      console.log(`[TELEGRAM] PDF URL available: ${hasPdfUrl}`);
 
-🚨 Priority:
-${priority || "normal"}
+      if (isPdfNotice && !hasPdfUrl) {
+        console.error("[TELEGRAM PDF ERROR] PDF uploaded but public URL is missing");
+      }
 
-━━━━━━━━━━━━━━━━━━
-NBKRIST Automated Broadcast
-`;
+      // Step 3: Multimodal inputs (Image / PDF)
+      let imageInlineData: { mimeType: string; data: string } | null = null;
+      if (req.body.imageUrl) {
+        imageInlineData = await fetchImageBase64(req.body.imageUrl);
+      }
 
-      const telegramUrl = `https://api.telegram.org/bot${botToken}/sendMessage`;
+      let pdfInlineData: { mimeType: string; data: string } | null = null;
+      if (trustedPdfUrl) {
+        pdfInlineData = await fetchPdfBase64(trustedPdfUrl);
+      }
 
-      const response = await fetch(telegramUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: message,
-          parse_mode: "Markdown",
-        }),
+      // Step 4: AI Analysis
+      let structuredSummary: StructuredNoticeSummary | null = null;
+      let aiAnalyzed = false;
+
+      try {
+        structuredSummary = await analyzeNoticeWithGemini(req.body, imageInlineData, pdfInlineData);
+        if (structuredSummary) {
+          aiAnalyzed = true;
+        }
+      } catch (aiErr: any) {
+        console.warn("[TELEGRAM AI] AI analysis exception, activating failsafe fallback:", aiErr?.message || aiErr);
+      }
+
+      // Step 5: Failsafe fallback
+      if (!structuredSummary) {
+        structuredSummary = createSafeFallbackSummary(req.body);
+      }
+      console.log("[TELEGRAM] AI analysis completed");
+
+      // Step 6: Construct Final Message (Backend Supplies Trusted PDF URL - AI cannot alter it)
+      console.log("[TELEGRAM] Building Telegram message");
+      const messageText = buildTelegramMessage(structuredSummary, {
+        ...req.body,
+        pdfUrl: trustedPdfUrl,
       });
 
-      const data = await response.json();
-      return res.json(data);
+      const pdfUrlIncluded = Boolean(hasPdfUrl && messageText.includes("📄 *Official PDF:*"));
+      console.log(`[TELEGRAM] PDF URL included: ${pdfUrlIncluded}`);
+
+      // Step 7: Send Telegram Notification
+      console.log("[TELEGRAM] Sending Telegram notification");
+      let telegramResult: any = null;
+
+      if (req.body.imageUrl) {
+        try {
+          const photoUrl = `https://api.telegram.org/bot${botToken}/sendPhoto`;
+          const caption = messageText.length > 1024 ? messageText.substring(0, 1020) + "..." : messageText;
+
+          let photoRes = await fetch(photoUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              chat_id: chatId,
+              photo: req.body.imageUrl,
+              caption: caption,
+              parse_mode: "Markdown",
+            }),
+          });
+
+          let photoData = await photoRes.json();
+          if (!photoRes.ok && photoData?.description?.includes("can't parse entities")) {
+            photoRes = await fetch(photoUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: chatId,
+                photo: req.body.imageUrl,
+                caption: caption.replace(/[*_`\[\]()]/g, ""),
+              }),
+            });
+            photoData = await photoRes.json();
+          }
+
+          if (photoRes.ok && photoData?.ok) {
+            telegramResult = photoData;
+          } else {
+            console.warn("[TELEGRAM] sendPhoto returned non-OK, falling back to sendMessage:", photoData);
+          }
+        } catch (photoErr: any) {
+          console.warn("[TELEGRAM] sendPhoto failed, fallback to sendMessage:", photoErr?.message || photoErr);
+        }
+      }
+
+      if (!telegramResult) {
+        const msgUrl = `https://api.telegram.org/bot${botToken}/sendMessage`;
+        let msgRes = await fetch(msgUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: messageText,
+            parse_mode: "Markdown",
+          }),
+        });
+
+        let msgData = await msgRes.json();
+        if (!msgRes.ok && msgData?.description?.includes("can't parse entities")) {
+          msgRes = await fetch(msgUrl, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              chat_id: chatId,
+              text: messageText.replace(/[*_`\[\]()]/g, ""),
+            }),
+          });
+          msgData = await msgRes.json();
+        }
+
+        telegramResult = msgData;
+      }
+
+      // Step 8: Attach Original PDF Document to Telegram if present
+      if (hasPdfUrl && trustedPdfUrl) {
+        try {
+          let docSent = false;
+          const cleanTitle = (req.body.title || "Official Document").trim();
+          const fileName = path.basename(trustedPdfUrl) || "Official_Notice.pdf";
+
+          // Option A: Send local file buffer via multipart/form-data
+          const possiblePaths = [
+            path.join(process.cwd(), "public", "uploads", fileName),
+            path.join(process.cwd(), "dist", "uploads", fileName),
+          ];
+          let localPdfPath: string | null = null;
+          for (const p of possiblePaths) {
+            if (fs.existsSync(p)) {
+              localPdfPath = p;
+              break;
+            }
+          }
+
+          if (localPdfPath && fs.existsSync(localPdfPath)) {
+            const fileBuf = fs.readFileSync(localPdfPath);
+            const formData = new FormData();
+            formData.append("chat_id", chatId);
+            formData.append("document", new Blob([fileBuf], { type: "application/pdf" }), fileName);
+            formData.append("caption", `📄 Official PDF: ${cleanTitle}`);
+            formData.append("parse_mode", "Markdown");
+
+            const docRes = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+              method: "POST",
+              body: formData,
+            });
+            const docData = await docRes.json();
+            if (docData?.ok) {
+              docSent = true;
+              console.log("[TELEGRAM] Original PDF attached and sent successfully via multipart");
+            }
+          }
+
+          // Option B: If not sent via local buffer, send public HTTPS URL to Telegram sendDocument
+          if (!docSent && trustedPdfUrl.startsWith("https://")) {
+            const docRes = await fetch(`https://api.telegram.org/bot${botToken}/sendDocument`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: chatId,
+                document: trustedPdfUrl,
+                caption: `📄 Official PDF: ${cleanTitle}`,
+              }),
+            });
+            const docData = await docRes.json();
+            if (docData?.ok) {
+              docSent = true;
+              console.log("[TELEGRAM] Original PDF attached and sent successfully via document URL");
+            }
+          }
+        } catch (docErr: any) {
+          console.warn("[TELEGRAM] Optional document attachment dispatch noted:", docErr?.message || docErr);
+        }
+      }
+
+      console.log("[TELEGRAM] Telegram notification sent");
+
+      return res.json({
+        success: Boolean(telegramResult?.ok),
+        aiAnalyzed,
+        telegramResult,
+        structured: structuredSummary,
+        pdfUrl: trustedPdfUrl,
+      });
     } catch (err: any) {
       console.error("Telegram notification delivery error:", err?.message || err);
       return res.status(500).json({
@@ -506,7 +1143,8 @@ NBKRIST Automated Broadcast
         const cleanName = originalName.replace(/[^a-zA-Z0-9.-]/g, "_");
         const timestamp = Date.now();
         const randomSuffix = Math.random().toString(36).substring(2, 9);
-        const folder = file.mimetype === "application/pdf" ? "circulars" : "posters";
+        const isDoc = file.mimetype.includes("pdf") || file.mimetype.includes("word") || file.mimetype.includes("document") || file.originalname.match(/\.(pdf|docx?|txt)$/i);
+        const folder = isDoc ? "circulars" : "posters";
         const storagePath = `${folder}/${timestamp}_${randomSuffix}_${cleanName}`;
         const localFileName = `${timestamp}_${randomSuffix}_${cleanName}`;
 
@@ -522,12 +1160,19 @@ NBKRIST Automated Broadcast
             const supabase = getSupabaseClient();
             const bucketName = "notice-files";
 
-            const { error: uploadError } = await supabase.storage
+            // Guard Supabase upload with a 1.5s timeout so user uploads never hang
+            const uploadPromise = supabase.storage
               .from(bucketName)
               .upload(storagePath, file.buffer, {
                 contentType: file.mimetype,
                 upsert: false,
               });
+            const timeoutPromise = new Promise<{ error: any }>((_, reject) =>
+              setTimeout(() => reject(new Error("Supabase storage upload timeout exceeded")), 1500)
+            );
+
+            const result = await Promise.race([uploadPromise, timeoutPromise]) as any;
+            const uploadError = result?.error;
 
             if (!uploadError) {
               const { data: publicUrlData } = supabase.storage
@@ -547,8 +1192,17 @@ NBKRIST Automated Broadcast
           }
         }
 
-        // If Supabase Storage was unavailable or encountered network failure, use persistent local storage
-        if (!publicUrl) {
+        let isPublic = false;
+        let storageProvider: "supabase" | "public-proxy" | "local" = "local";
+
+        // Check if Supabase URL is genuinely a valid public HTTPS URL
+        if (publicUrl && isValidPublicHttpsUrl(publicUrl)) {
+          isPublic = true;
+          storageProvider = "supabase";
+        }
+
+        // If Supabase Storage was unavailable or encountered network failure, use persistent server storage
+        if (!isPublic) {
           const uploadsDir = path.join(process.cwd(), "public", "uploads");
           if (!fs.existsSync(uploadsDir)) {
             fs.mkdirSync(uploadsDir, { recursive: true });
@@ -566,21 +1220,31 @@ NBKRIST Automated Broadcast
             fs.writeFileSync(path.join(distUploadsDir, localFileName), file.buffer);
           }
 
-          // Resolve absolute public URL with protocol and host
-          const forwardedProto = req.headers["x-forwarded-proto"];
-          const protocol = forwardedProto
-            ? String(forwardedProto).split(",")[0].trim()
-            : req.secure ? "https" : "http";
-          const host = req.get("host") || `localhost:${PORT}`;
-          publicUrl = `${protocol}://${host}/uploads/${localFileName}`;
+          const publicBase = getPublicBaseUrl(req);
+          if (isValidPublicHttpsUrl(publicBase)) {
+            // Live public domain or configured APP_URL
+            publicUrl = `${publicBase}/api/docs/public/${localFileName}`;
+            isPublic = true;
+            storageProvider = "public-proxy";
+            console.log("[SERVER STORAGE] Public HTTPS proxy route generated for mobile QR code and Telegram:", publicUrl);
+          } else {
+            // Local development machine: browser access only
+            const host = req.get("host") || "";
+            const protocol = req.secure ? "https" : "http";
+            publicUrl = `${protocol}://${host || `localhost:${PORT}`}/uploads/${localFileName}`;
+            isPublic = false;
+            storageProvider = "local";
+            console.log("[SERVER STORAGE] Local non-public URL stored (QR code will not encode local address):", publicUrl);
+          }
           resolvedStoragePath = `uploads/${localFileName}`;
-          console.log("[SERVER STORAGE] File successfully stored in local upload store:", publicUrl);
         }
 
         return res.json({
           success: true,
           publicUrl,
           path: resolvedStoragePath,
+          isPublic,
+          storageProvider,
         });
       } catch (uploadErr: any) {
         console.error("Storage upload exception:", uploadErr?.message || uploadErr);
@@ -613,6 +1277,57 @@ NBKRIST Automated Broadcast
         });
       }
     });
+  });
+
+  // Secure Public Document Proxy Route for Global Cross-Device Mobile QR Code Scanning
+  // Streams circular PDFs and flyer images inline with permissive CORS and caching headers
+  app.get("/api/docs/public/:filename", (req, res) => {
+    const rawFilename = req.params.filename;
+    const filename = path.basename(rawFilename);
+
+    if (!filename || filename.includes("..") || filename !== rawFilename) {
+      return res.status(400).send("Invalid document identifier.");
+    }
+
+    const possiblePaths = [
+      path.join(process.cwd(), "public", "uploads", filename),
+      path.join(process.cwd(), "dist", "uploads", filename),
+    ];
+
+    let foundPath: string | null = null;
+    for (const p of possiblePaths) {
+      if (fs.existsSync(p)) {
+        foundPath = p;
+        break;
+      }
+    }
+
+    if (!foundPath) {
+      return res.status(404).send("Document not found or has expired.");
+    }
+
+    const ext = path.extname(filename).toLowerCase();
+    const mimeTypes: Record<string, string> = {
+      ".pdf": "application/pdf",
+      ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      ".doc": "application/msword",
+      ".txt": "text/plain; charset=utf-8",
+      ".jpg": "image/jpeg",
+      ".jpeg": "image/jpeg",
+      ".png": "image/png",
+      ".webp": "image/webp",
+    };
+
+    const contentType = mimeTypes[ext] || "application/octet-stream";
+
+    res.setHeader("Content-Type", contentType);
+    res.setHeader("Content-Disposition", `inline; filename="${filename}"`);
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+
+    const stream = fs.createReadStream(foundPath);
+    stream.pipe(res);
   });
 
   // Vite middleware in dev, static files in prod

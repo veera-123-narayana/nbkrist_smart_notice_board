@@ -1,6 +1,7 @@
 export interface Notice {
   id: string;
   title: string;
+  description?: string; // Rich detailed description/body text
   department: string[]; // ['CSE', 'ECE', etc.] or ['ALL']
   type: 'image' | 'pdf';
   url: string; // Image URL or visual asset description
@@ -14,6 +15,32 @@ export interface Notice {
   endDateTime: string;
   qrCodeData: string; // The text content to generate QR code or URL
   isArchived: boolean;
+  // Specific Placement / Recruitment Drive Details
+  placementDetails?: {
+    companyName?: string;
+    role?: string;
+    packageCtc?: string;
+    applicationStartDate?: string;
+    applicationEndDate?: string;
+    driveDate?: string;
+    eligibilityCriteria?: string;
+    venue?: string;
+    registrationUrl?: string;
+  };
+  // Custom Key-Value headings & attributes (e.g. Chief Guest, Dress Code, Time)
+  customFields?: {
+    label: string;
+    value: string;
+  }[];
+  // Template & Visual Designer config
+  templateDesign?: {
+    templateId?: string;
+    themeGradient?: string;
+    badgeText?: string;
+    badgeIcon?: string;
+    layoutStyle?: 'split-card' | 'hero-banner' | 'official-circular' | 'tech-fest';
+    accentColor?: string;
+  };
   pdfPages?: {
     pageNumber: number;
     title: string;

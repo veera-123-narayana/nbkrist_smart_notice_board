@@ -52,18 +52,10 @@ export function isValidPublicDocumentUrl(url?: string | null): boolean {
 
   const lower = trimmed.toLowerCase();
 
-  // Allow /uploads/ paths for uploaded documents served by the platform
-  if (trimmed.startsWith('/uploads/')) {
-    return true;
-  }
-
-  // Allow blob: and data: URLs for locally stored or uploaded document previews
-  if (lower.startsWith('blob:') || lower.startsWith('data:')) {
-    return true;
-  }
-
-  // Reject other local schemes and temporary browser representations
+  // Strictly reject blob:, data:, and file: URLs
   if (
+    lower.startsWith('blob:') ||
+    lower.startsWith('data:') ||
     lower.startsWith('file:') ||
     lower.startsWith('./') ||
     lower.startsWith('../')
@@ -71,8 +63,23 @@ export function isValidPublicDocumentUrl(url?: string | null): boolean {
     return false;
   }
 
+  // Strictly reject relative paths
+  if (trimmed.startsWith('/')) {
+    return false;
+  }
+
+  // Strictly require HTTPS scheme for global cross-device QR scanning
+  if (!lower.startsWith('https://')) {
+    return false;
+  }
+
   // Reject localhost and loopback networks
   if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0)(:\d+)?(\/|$)/i.test(trimmed)) {
+    return false;
+  }
+
+  // Reject private network IP addresses (10.x, 192.168.x, 172.16-31.x)
+  if (/^https?:\/\/(10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?(\/|$)/i.test(trimmed)) {
     return false;
   }
 
@@ -93,22 +100,17 @@ export function isValidPublicDocumentUrl(url?: string | null): boolean {
     }
   }
 
-  // Must begin with standard HTTP or HTTPS
-  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
-    return false;
-  }
-
-  // Validate URL syntax and verify it points to a real domain with top-level or sub-domain
+  // Validate URL syntax and verify it points to a real public domain
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    if (parsed.protocol !== 'https:') {
       return false;
     }
     if (!parsed.hostname || !parsed.hostname.includes('.')) {
       return false;
     }
     // Reject localhost domain names like *.localhost
-    if (parsed.hostname.endsWith('.localhost')) {
+    if (parsed.hostname.endsWith('.localhost') || parsed.hostname === 'localhost') {
       return false;
     }
     return true;
