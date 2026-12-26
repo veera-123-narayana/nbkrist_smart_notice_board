@@ -12,15 +12,21 @@ CHECK_INTERVAL=15
 CRASH_COUNT=0
 MAX_RAPID_CRASHES=5
 
+UID_NUM="$(id -u)"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$UID_NUM}"
 export DISPLAY="${DISPLAY:-:0}"
 export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
+if [ -z "$WAYLAND_DISPLAY" ] && [ -S "$XDG_RUNTIME_DIR/wayland-0" ]; then
+  export WAYLAND_DISPLAY="wayland-0"
+fi
 
 echo "[Watchdog] NBKRIST Signage Watchdog started. Polling every ${CHECK_INTERVAL}s..."
 
-while true; do
-  sleep "$CHECK_INTERVAL"
+# Initial grace period so desktop autostart launches Chromium first
+sleep 20
 
-  # 1. Check if Chromium / Chromium-browser is running
+while true; do
+  # 1. Check if Chromium kiosk process is running
   if ! pgrep -f "chromium.*--kiosk" >/dev/null 2>&1; then
     echo "[Watchdog] ALERT: Chromium kiosk process not detected! Restarting..."
     
@@ -59,10 +65,12 @@ while true; do
     xset s noblank 2>/dev/null || true
   fi
 
-  # 3. Ensure unclutter cursor-hiding daemon is alive
-  if command -v unclutter >/dev/null 2>&1; then
+  # 3. Ensure unclutter cursor-hiding daemon is alive (X11 only)
+  if [ -z "$WAYLAND_DISPLAY" ] && command -v unclutter >/dev/null 2>&1; then
     if ! pgrep -x unclutter >/dev/null 2>&1; then
-      unclutter -idle 0.5 -root &
+      unclutter -idle 0.2 -root >/dev/null 2>&1 &
     fi
   fi
+
+  sleep "$CHECK_INTERVAL"
 done

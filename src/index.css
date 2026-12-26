@@ -61,6 +61,19 @@
   scrollbar-width: none;  /* Firefox */
 }
 
+/* Hardened Raspberry Pi / TV Kiosk Appliance fit-to-screen rules */
+html:has(#kiosk-appliance-root),
+body:has(#kiosk-appliance-root),
+#kiosk-appliance-root {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100dvh;
+  overflow: hidden;
+  background-color: #020617;
+  cursor: none;
+}
+
 /* Immersive UI Specific Themes */
 .glass {
   background: rgba(30, 41, 59, 0.7);

@@ -541,9 +541,9 @@ export default function KioskDisplay({
 
   return (
     <div 
-      className="fixed inset-0 w-screen h-screen overflow-hidden select-none select-none z-40 flex flex-col font-sans transition-all duration-1000"
+      className={`fixed inset-0 w-screen h-screen overflow-hidden select-none z-40 flex flex-col font-sans transition-all duration-1000 ${isKioskAppliance ? 'cursor-none' : ''}`}
       style={{
-        height: '100vh',
+        height: '100dvh',
         width: '100vw',
         color: activeTheme.textColor,
         textShadow: activeTheme.glowEffect ? `0 0 12px ${activeTheme.primaryColor}20` : 'none'

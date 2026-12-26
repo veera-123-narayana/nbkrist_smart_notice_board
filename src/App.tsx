@@ -6,14 +6,14 @@ import { NbkristLogo } from './components/NbkristLogo';
 import { Monitor, Shield, Sparkles, LayoutGrid, Calendar, HelpCircle, QrCode } from 'lucide-react';
 
 export default function App() {
-  // Query param parsing for Raspberry Pi Smart Signage Appliance boot (?mode=kiosk)
+  // Query param or /kiosk path parsing for Raspberry Pi Smart Signage Appliance boot
   const searchParams = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
-  const isKioskQuery = searchParams?.get('mode') === 'kiosk';
+  const pathParts = typeof window !== 'undefined' ? window.location.pathname.split('/').filter(Boolean) : [];
+  const isKioskQuery = searchParams?.get('mode') === 'kiosk' || pathParts[0] === 'kiosk';
   const urlDept = searchParams?.get('dept') || 'ALL';
   const urlDeviceId = searchParams?.get('deviceId') || undefined;
 
   // Check for mobile QR code scan navigation (?notice=notice-id or /notice/notice-id)
-  const pathParts = typeof window !== 'undefined' ? window.location.pathname.split('/').filter(Boolean) : [];
   const isNoticePath = pathParts[0] === 'notice' && pathParts[1];
   const initialNoticeId = searchParams?.get('notice') || searchParams?.get('noticeId') || (isNoticePath ? pathParts[1] : null);
 
