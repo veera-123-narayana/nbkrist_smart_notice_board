@@ -6,7 +6,14 @@ export interface Notice {
   type: 'image' | 'pdf';
   url: string; // Image URL or visual asset description
   imageUrl?: string; // Opt-in base64 uploaded or pasted external image URL to display
-  pdfUrl?: string; // Direct Supabase Storage public download URL for attached PDF document
+  pdfUrl?: string; // Direct Supabase Storage or Google Drive public download URL
+  pdfPath?: string; // Supabase storage path or local relative path
+  pdfFileName?: string; // Sanitized storage filename (e.g. timestamp_random_clean.pdf)
+  originalFileName?: string; // User's original human-readable filename (e.g. Circular_May_2026.pdf)
+  driveEmail?: string; // Target Google Drive email (e.g. 23kb1a3334@nbkrist.org)
+  driveUrl?: string; // Direct public Google Drive link
+  documentSource?: 'drive' | 'upload' | 'text';
+  isSimulated?: boolean; // True if using institutional demo text template
   category: 'circular' | 'placement' | 'event' | 'timetable' | 'exam' | 'general';
   priority: 'emergency' | 'urgent' | 'important' | 'high' | 'medium' | 'normal';
   uploadedBy: string;

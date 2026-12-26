@@ -15,7 +15,8 @@ import {
   saveCachedThemes,
   saveCachedScreens,
 } from './services/cache/offlineCache';
-import { isValidPublicDocumentUrl } from './utils/documentUrl';
+import { isValidPublicDocumentUrl, resolveNoticeDocumentUrl, normalizeGoogleDriveUrl } from './utils/documentUrl';
+import { repairNoticeQrCodes } from './services/migrations/repairNoticeQrCodes';
 
 // Channel for multi-tab real-time sync in the browser
 const SYNC_CHANNEL_NAME = 'nbkrist_noticeboard_live_sync';
@@ -63,27 +64,77 @@ const saveToStorage = <T>(key: string, value: T) => {
 };
 
 /**
- * Sanitizes notices so that any obsolete, sample, or dummy 404 URLs
- * (such as nbkrist.org/circulars/... or Date.now() dummy URLs) are cleared.
- * Ensures QR codes only link to genuine, valid public download URLs.
+ * Sanitizes notices according to system requirements:
+ * 1. Required flow: Uploaded PDF -> storage upload -> getPublicUrl(path) -> notice.pdfUrl -> notice.qrCodeData = notice.pdfUrl -> QR encodes notice.pdfUrl.
+ * 2. pdfPath, pdfFileName, originalFileName, pdfUrl, and qrCodeData are strictly saved and preserved on updates.
+ * 3. sanitizeNotice() must not drop, reset, or default these fields.
+ * 4. Rejects any pdfUrl or qrCodeData that contains localhost, blob:, netlify.app, ais-dev-, ais-pre-,
+ *    or equals the site origin, for all notice types. If rejected, clears the field.
+ * 5. Forces qrCodeData = pdfUrl when loading from Firestore, localStorage and IndexedDB,
+ *    including for notices created before this fix (unless an image notice has an external registration link).
  */
 export function sanitizeNotice(notice: Notice): Notice {
   const n = { ...notice };
-  if (n.type === 'pdf') {
-    if (n.pdfUrl && !isValidPublicDocumentUrl(n.pdfUrl)) {
-      n.pdfUrl = '';
-    }
-    if (n.qrCodeData && !isValidPublicDocumentUrl(n.qrCodeData)) {
-      n.qrCodeData = '';
-    }
-    if (n.url && !isValidPublicDocumentUrl(n.url)) {
-      n.url = 'custom_pdf';
-    }
-  } else {
-    if (n.qrCodeData && !isValidPublicDocumentUrl(n.qrCodeData)) {
-      n.qrCodeData = '';
-    }
+
+  // Helper to test if a URL string is invalid or points to forbidden origins/homepages
+  const isRejectedUrl = (url: string | null | undefined): boolean => {
+    if (!url || typeof url !== 'string') return false;
+    const trimmed = url.trim();
+    if (!trimmed) return false;
+    return !isValidPublicDocumentUrl(trimmed);
+  };
+
+  // Reject and clear forbidden pdfUrl
+  if (n.pdfUrl && isRejectedUrl(n.pdfUrl)) {
+    n.pdfUrl = '';
   }
+
+  // Reject and clear forbidden qrCodeData
+  if (n.qrCodeData && isRejectedUrl(n.qrCodeData)) {
+    n.qrCodeData = '';
+  }
+
+  // Reject and clear forbidden general url if of type pdf
+  if (n.type === 'pdf' && n.url && isRejectedUrl(n.url)) {
+    n.url = '';
+  }
+
+  // Resolve effective PDF URL
+  let effectivePdfUrl = (n.pdfUrl && typeof n.pdfUrl === 'string') ? n.pdfUrl.trim() : '';
+  if (!effectivePdfUrl && n.driveUrl && typeof n.driveUrl === 'string' && n.driveUrl.trim() && !isRejectedUrl(n.driveUrl)) {
+    effectivePdfUrl = n.driveUrl.trim();
+  } else if (
+    !effectivePdfUrl &&
+    n.type === 'pdf' &&
+    n.url &&
+    typeof n.url === 'string' &&
+    (n.url.startsWith('https://') || n.url.startsWith('http://')) &&
+    !isRejectedUrl(n.url)
+  ) {
+    effectivePdfUrl = n.url.trim();
+  }
+
+  // If effective PDF URL is present, enforce both pdfUrl and qrCodeData strictly match it
+  if (effectivePdfUrl) {
+    n.pdfUrl = effectivePdfUrl;
+    n.qrCodeData = effectivePdfUrl;
+  } else if (n.type === 'pdf') {
+    // If it's a PDF notice without a valid remote URL, ensure qrCodeData is cleared
+    n.qrCodeData = '';
+    n.pdfUrl = '';
+  }
+
+  // Preserve existing pdfPath, pdfFileName, and originalFileName without dropping or resetting
+  if (n.pdfPath && typeof n.pdfPath === 'string') {
+    n.pdfPath = n.pdfPath.trim();
+  }
+  if (n.pdfFileName && typeof n.pdfFileName === 'string') {
+    n.pdfFileName = n.pdfFileName.trim();
+  }
+  if (n.originalFileName && typeof n.originalFileName === 'string') {
+    n.originalFileName = n.originalFileName.trim();
+  }
+
   return n;
 }
 
@@ -100,7 +151,14 @@ class GlobalStateEngine {
   private isInitializedFromCache = false;
 
   constructor() {
-    this.notices = loadFromStorage(STORAGE_KEYS.NOTICES, INITIAL_NOTICES).map(sanitizeNotice);
+    const rawNotices = loadFromStorage(STORAGE_KEYS.NOTICES, INITIAL_NOTICES);
+    const { updatedNotices, result } = repairNoticeQrCodes(rawNotices);
+    this.notices = updatedNotices.map(sanitizeNotice);
+    if (result.noticesRepairedCount > 0) {
+      console.log(`[MIGRATION] Repaired ${result.noticesRepairedCount} existing notices with mismatched/missing qrCodeData.`);
+      saveToStorage(STORAGE_KEYS.NOTICES, this.notices);
+      saveCachedNotices(this.notices).catch(() => {});
+    }
     this.alerts = loadFromStorage(STORAGE_KEYS.ALERTS, INITIAL_ALERTS);
     this.themes = loadFromStorage(STORAGE_KEYS.THEMES, DEFAULT_THEMES);
     this.screens = loadFromStorage(STORAGE_KEYS.SCREENS, INITIAL_SCREENS);
@@ -359,7 +417,19 @@ class GlobalStateEngine {
   }
 
   public updateNotice(id: string, updated: Partial<Notice>) {
-    this.notices = this.notices.map((n) => (n.id === id ? { ...n, ...updated } : n));
+    this.notices = this.notices.map((n) => {
+      if (n.id !== id) return n;
+      const merged: Notice = {
+        ...n,
+        ...updated,
+        pdfPath: updated.pdfPath !== undefined ? updated.pdfPath : n.pdfPath,
+        pdfFileName: updated.pdfFileName !== undefined ? updated.pdfFileName : n.pdfFileName,
+        originalFileName: updated.originalFileName !== undefined ? updated.originalFileName : n.originalFileName,
+        pdfUrl: updated.pdfUrl !== undefined ? updated.pdfUrl : n.pdfUrl,
+        qrCodeData: updated.qrCodeData !== undefined ? updated.qrCodeData : (updated.pdfUrl || n.qrCodeData || n.pdfUrl || ''),
+      };
+      return sanitizeNotice(merged);
+    });
     saveToStorage(STORAGE_KEYS.NOTICES, this.notices);
     this.addLog(this.activeUser.email, 'UPDATED_NOTICE', `Updated notice ID: ${id}`);
     this.broadcastChange();

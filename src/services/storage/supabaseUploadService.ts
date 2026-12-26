@@ -1,13 +1,16 @@
 import { auth } from "../../firebase/config";
 import { storeEngine } from "../../store";
 import { isValidPublicDocumentUrl } from "../../utils/documentUrl";
+import { getBackendApiUrl } from "../../config/backendUrl";
 
 export interface SupabaseUploadResult {
   success: boolean;
   publicUrl: string;
   path: string;
+  fileName?: string;
+  originalFileName?: string;
   isPublic: boolean;
-  storageProvider: "supabase" | "public-proxy" | "local" | "browser";
+  storageProvider: "supabase" | "public-proxy" | "local" | "browser" | "server";
   warning?: string;
 }
 
@@ -52,7 +55,8 @@ export async function uploadFileToSupabase(file: File): Promise<SupabaseUploadRe
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 12000);
 
-    const response = await fetch("/api/storage/upload", {
+    const uploadEndpoint = getBackendApiUrl("/api/storage/upload");
+    const response = await fetch(uploadEndpoint, {
       method: "POST",
       headers,
       body: formData,
@@ -62,25 +66,35 @@ export async function uploadFileToSupabase(file: File): Promise<SupabaseUploadRe
 
     if (response.ok) {
       const data = await response.json();
-      if (data?.success && data?.publicUrl) {
-        const isUrlValid = isValidPublicDocumentUrl(data.publicUrl);
-        const isActuallyPublic = Boolean(data.isPublic && isUrlValid);
-        console.log("[STORAGE UPLOAD] Stored on server. Public HTTPS verified:", isActuallyPublic, data.publicUrl);
+      if (data?.success && (data?.publicUrl || data?.path)) {
+        // Direct storage public URL returned from server upload
+        let publicUrl = data.publicUrl || "";
+        if (publicUrl.startsWith("/") && typeof window !== "undefined") {
+          publicUrl = `${window.location.origin}${publicUrl}`;
+        }
+        const isUrlValid = isValidPublicDocumentUrl(publicUrl);
+        const isActuallyPublic = Boolean(data.isPublic !== false && isUrlValid);
+        console.log("[STORAGE UPLOAD] Stored successfully. Public URL:", publicUrl, "isPublic:", isActuallyPublic);
         return {
           success: true,
-          publicUrl: data.publicUrl,
+          publicUrl,
           path: data.path || `uploads/${file.name}`,
+          fileName: data.fileName || file.name,
+          originalFileName: data.originalFileName || file.name,
           isPublic: isActuallyPublic,
-          storageProvider: data.storageProvider || (isActuallyPublic ? "public-proxy" : "local"),
+          storageProvider: data.storageProvider || "server",
           warning: data.warning,
         };
       }
+    } else {
+      const errBody = await response.text().catch(() => "");
+      console.warn(`[STORAGE UPLOAD] Server returned HTTP ${response.status}:`, errBody);
     }
   } catch (err: any) {
     console.warn("[STORAGE UPLOAD] Server storage upload failed or timed out:", err?.message || err);
   }
 
-  // 2. Resilient client-side storage fallback for immediate on-screen rendering
+  // 2. Resilient client-side storage fallback for immediate on-screen rendering only (NOT scannable via QR)
   console.log("[STORAGE UPLOAD] Activating local browser preview representation");
   const localBlobUrl = URL.createObjectURL(file);
 
@@ -88,8 +102,10 @@ export async function uploadFileToSupabase(file: File): Promise<SupabaseUploadRe
     success: true,
     publicUrl: localBlobUrl,
     path: `local/${Date.now()}_${file.name.replace(/[^a-zA-Z0-9.-]/g, "_")}`,
+    fileName: file.name,
+    originalFileName: file.name,
     isPublic: false,
     storageProvider: "browser",
-    warning: "Stored locally for screen preview. Mobile QR code requires public HTTPS cloud storage.",
+    warning: "Server upload failed — preview only. QR code requires a reachable server/cloud PDF URL or Google Drive link.",
   };
 }

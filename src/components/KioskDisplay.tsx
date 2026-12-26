@@ -20,6 +20,8 @@ import {
   Wifi,
   WifiOff,
   RefreshCw,
+  AlertTriangle,
+  ExternalLink,
 } from "lucide-react";
 
 interface KioskDisplayProps {
@@ -94,6 +96,12 @@ export default function KioskDisplay({
   const [activeNotice, setActiveNotice] = useState<Notice | null>(null);
   const [activePdfNotice, setActivePdfNotice] = useState<Notice | null>(null);
   
+  // Dynamic PDF page extraction state for rendering directly from pdfUrl
+  const [dynamicPdfPages, setDynamicPdfPages] = useState<{ pageNumber: number; dataUrl: string }[]>([]);
+  const [pdfIframeUrl, setPdfIframeUrl] = useState<string | null>(null);
+  const [isPdfLoading, setIsPdfLoading] = useState(false);
+  const [pdfLoadError, setPdfLoadError] = useState<string | null>(null);
+
   // PDF Scrolling state
   const [currentPdfPage, setCurrentPdfPage] = useState(1);
   const pdfScrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -242,6 +250,225 @@ export default function KioskDisplay({
     setCurrentPdfPage(1);
     setScrollPhase('idle');
   }, [pdfNotices.length, store.notices, currentDept]);
+
+  // Dynamically load and render all pages of the real uploaded PDF (with Google Drive & native iframe fallback)
+  useEffect(() => {
+    let isCancelled = false;
+    if (!activePdfNotice) {
+      setDynamicPdfPages([]);
+      setPdfIframeUrl(null);
+      setIsPdfLoading(false);
+      setPdfLoadError(null);
+      return;
+    }
+
+    // Check if the notice already has pre-rasterized page images
+    if (activePdfNotice.pdfPages && activePdfNotice.pdfPages.length > 0 && activePdfNotice.pdfPages[0].pageImageUrl) {
+      setDynamicPdfPages([]);
+      setPdfIframeUrl(null);
+      setIsPdfLoading(false);
+      setPdfLoadError(null);
+      return;
+    }
+
+    const rawUrl = (activePdfNotice.pdfUrl || '').trim();
+    const driveUrl = (activePdfNotice.driveUrl || '').trim();
+    const effectiveUrl = rawUrl || driveUrl;
+
+    // Helper: Detect Google Drive file URL and convert to /preview embed (NEVER pass Drive HTML to PDF.js)
+    const getGoogleDriveEmbedUrl = (url: string): string | null => {
+      if (!url) return null;
+      const fileMatch = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/i);
+      if (fileMatch?.[1]) return `https://drive.google.com/file/d/${fileMatch[1]}/preview`;
+      const idMatch = url.match(/[?&]id=([a-zA-Z0-9_-]+)/i);
+      if (url.toLowerCase().includes('drive.google.com') && idMatch?.[1]) {
+        return `https://drive.google.com/file/d/${idMatch[1]}/preview`;
+      }
+      const docsMatch = url.match(/docs\.google\.com\/(document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/i);
+      if (docsMatch?.[1] && docsMatch?.[2]) {
+        return `https://docs.google.com/${docsMatch[1]}/d/${docsMatch[2]}/preview`;
+      }
+      return null;
+    };
+
+    const driveEmbed = getGoogleDriveEmbedUrl(driveUrl) || getGoogleDriveEmbedUrl(rawUrl);
+    if (driveEmbed) {
+      setDynamicPdfPages([]);
+      setPdfIframeUrl(driveEmbed);
+      setIsPdfLoading(false);
+      setPdfLoadError(null);
+      return;
+    }
+
+    // Do not try to parse .docx / .doc / .txt files with PDF.js
+    const lowerFile = (activePdfNotice.originalFileName || activePdfNotice.pdfFileName || rawUrl).toLowerCase().split('?')[0];
+    if (lowerFile.endsWith('.docx') || lowerFile.endsWith('.doc') || lowerFile.endsWith('.txt')) {
+      setDynamicPdfPages([]);
+      setPdfIframeUrl(null);
+      setIsPdfLoading(false);
+      setPdfLoadError(null);
+      return;
+    }
+
+    // Build prioritized candidate PDF URLs (prefer same-origin /api/docs/public/ when available)
+    const candidates: string[] = [];
+    const storedFileName = (activePdfNotice.pdfFileName || '').trim();
+    if (storedFileName && !storedFileName.startsWith('Google_Drive_') && !storedFileName.includes('..') && storedFileName.toLowerCase().endsWith('.pdf')) {
+      candidates.push(`/api/docs/public/${encodeURIComponent(storedFileName)}`);
+    }
+    if (effectiveUrl && !effectiveUrl.startsWith('blob:') && !effectiveUrl.startsWith('data:')) {
+      if (
+        effectiveUrl.startsWith('http://') ||
+        effectiveUrl.startsWith('https://') ||
+        effectiveUrl.startsWith('/uploads/') ||
+        effectiveUrl.startsWith('/api/docs/public/')
+      ) {
+        if (!candidates.includes(effectiveUrl)) {
+          candidates.push(effectiveUrl);
+        }
+      }
+    }
+
+    if (candidates.length === 0) {
+      setDynamicPdfPages([]);
+      setPdfIframeUrl(null);
+      setIsPdfLoading(false);
+      setPdfLoadError(null);
+      return;
+    }
+
+    setIsPdfLoading(true);
+    setPdfLoadError(null);
+    setPdfIframeUrl(null);
+
+    const hasPdfMagicBytes = (buf: ArrayBuffer): boolean => {
+      const view = new Uint8Array(buf, 0, Math.min(buf.byteLength, 1024));
+      let header = '';
+      for (let i = 0; i < view.length; i++) header += String.fromCharCode(view[i]);
+      return header.includes('%PDF-');
+    };
+
+    const ensurePdfJs = async (): Promise<any> => {
+      const win = window as any;
+      if (!win.pdfjsLib) {
+        await new Promise<void>((resolve, reject) => {
+          const existing = document.querySelector('script[src*="pdf.min.js"]');
+          const timer = setTimeout(() => reject(new Error('PDF viewer load timed out')), 6000);
+          if (existing) {
+            const check = setInterval(() => {
+              if (win.pdfjsLib) {
+                clearInterval(check);
+                clearTimeout(timer);
+                resolve();
+              }
+            }, 100);
+            return;
+          }
+          const script = document.createElement('script');
+          script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+          script.onload = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          script.onerror = () => {
+            clearTimeout(timer);
+            reject(new Error('PDF viewer unavailable'));
+          };
+          document.head.appendChild(script);
+        });
+      }
+      if (win.pdfjsLib?.GlobalWorkerOptions && !win.pdfjsLib.GlobalWorkerOptions.workerSrc) {
+        win.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      }
+      return win.pdfjsLib;
+    };
+
+    const renderPdf = async () => {
+      let verifiedUrl: string | null = null;
+      let verifiedBytes: ArrayBuffer | null = null;
+
+      // 1. Fetch & verify real %PDF- bytes so PDF.js is NEVER fed HTML/404 pages
+      for (const candidate of candidates) {
+        if (isCancelled) return;
+        try {
+          const res = await fetch(candidate, { method: 'GET' });
+          if (!res.ok) continue;
+          const bytes = await res.arrayBuffer();
+          if (bytes.byteLength > 0 && hasPdfMagicBytes(bytes)) {
+            verifiedUrl = candidate;
+            verifiedBytes = bytes;
+            break;
+          }
+        } catch {
+          // Try next candidate URL
+        }
+      }
+
+      if (isCancelled) return;
+
+      if (!verifiedBytes || !verifiedUrl) {
+        // Fall back to native embedded viewer if a valid URL exists instead of showing an ugly crash
+        setDynamicPdfPages([]);
+        setPdfIframeUrl(candidates[candidates.length - 1] || null);
+        setIsPdfLoading(false);
+        setPdfLoadError(null);
+        return;
+      }
+
+      // 2. Render verified PDF bytes with PDF.js (pass a copy so buffer stays valid)
+      try {
+        const pdfjsLib = await ensurePdfJs();
+        if (!pdfjsLib || isCancelled) return;
+
+        const loadingTask = pdfjsLib.getDocument({ data: verifiedBytes.slice(0) });
+        const pdf = await loadingTask.promise;
+        const totalPages = Math.min(pdf.numPages, 20);
+        const pages: { pageNumber: number; dataUrl: string }[] = [];
+
+        for (let i = 1; i <= totalPages; i++) {
+          if (isCancelled) return;
+          const page = await pdf.getPage(i);
+          const viewport = page.getViewport({ scale: 1.5 });
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            canvas.height = viewport.height;
+            canvas.width = viewport.width;
+            await page.render({ canvasContext: ctx, viewport }).promise;
+            pages.push({
+              pageNumber: i,
+              dataUrl: canvas.toDataURL('image/jpeg', 0.9),
+            });
+          }
+        }
+
+        if (!isCancelled) {
+          if (pages.length > 0) {
+            setDynamicPdfPages(pages);
+            setPdfIframeUrl(null);
+          } else {
+            setDynamicPdfPages([]);
+            setPdfIframeUrl(verifiedUrl);
+          }
+          setIsPdfLoading(false);
+          setPdfLoadError(null);
+        }
+      } catch (err: any) {
+        if (!isCancelled) {
+          console.warn('[PDF VIEWER] Falling back to embedded PDF viewer:', err?.message || err);
+          setDynamicPdfPages([]);
+          setPdfIframeUrl(verifiedUrl);
+          setIsPdfLoading(false);
+          setPdfLoadError(null);
+        }
+      }
+    };
+
+    renderPdf();
+    return () => {
+      isCancelled = true;
+    };
+  }, [activePdfNotice?.id, activePdfNotice?.pdfUrl, activePdfNotice?.driveUrl, activePdfNotice?.pdfFileName]);
 
   // Handle PDF automated scroll and page transitioning
   useEffect(() => {
@@ -506,10 +733,10 @@ export default function KioskDisplay({
                   <div className="text-right text-xs">
                     <p className="font-semibold text-rose-500">MOBILE SCAN ACCESS</p>
                     <p className="text-[9px] opacity-70">
-                      {resolveNoticeDocumentUrl(emergencyNotice) ? 'Scan to fetch files off-grid' : 'Emergency advisory'}
+                      {resolveNoticeDocumentUrl(emergencyNotice) ? 'Scan for direct official PDF' : 'Emergency advisory'}
                     </p>
                   </div>
-                  <CollegeQRCode value={resolveNoticeDocumentUrl(emergencyNotice) || ''} size={110} />
+                  <CollegeQRCode value={resolveNoticeDocumentUrl(emergencyNotice)} size={110} />
                 </div>
               </div>
             </div>
@@ -599,151 +826,192 @@ export default function KioskDisplay({
                         <span className="bg-red-600 text-white font-mono font-bold text-[9px] px-1.5 py-0.5 rounded tracking-wide animate-pulse">
                           PDF VIEW
                         </span>
-                        <span className="text-xs font-bold text-slate-400 truncate max-w-[150px] font-mono select-all">
-                          NBKRIST_CIRC_{activePdfNotice.id.slice(-4).toUpperCase()}.pdf
+                        <span className="text-xs font-bold text-slate-300 truncate max-w-[180px] font-mono select-all">
+                          {activePdfNotice.originalFileName || activePdfNotice.pdfFileName || (activePdfNotice.pdfUrl ? activePdfNotice.pdfUrl.split('/').pop()?.split('?')[0] : '') || activePdfNotice.title || `CIRCULAR_${activePdfNotice.id.slice(-4).toUpperCase()}.pdf`}
                         </span>
                       </div>
-                      <div className="text-[10px] opacity-75 font-mono">
-                        Page {currentPdfPage} of {activePdfNotice.pdfPages?.length || 1}
+                      <div className="flex items-center gap-2">
+                        {resolveNoticeDocumentUrl(activePdfNotice) && (
+                          <a
+                            href={resolveNoticeDocumentUrl(activePdfNotice)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-300 border border-indigo-500/40 rounded text-[10px] font-mono transition-colors"
+                            title="Open or Download uploaded document directly"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>{activePdfNotice.driveUrl ? 'Google Drive Doc' : 'Direct PDF'}</span>
+                          </a>
+                        )}
+                        <div className="text-[10px] opacity-75 font-mono text-slate-300">
+                          Page {currentPdfPage} of {
+                            dynamicPdfPages.length > 0 
+                              ? dynamicPdfPages.length 
+                              : (activePdfNotice.pdfPages?.length || 1)
+                          }
+                        </div>
                       </div>
                     </div>
 
                     {/* Core Scroll View Body */}
                     <div 
                       ref={pdfScrollContainerRef}
-                      className="flex-1 w-full p-4 overflow-y-hidden select-text relative scrollbar-none-layout flex flex-col gap-6"
+                      className="flex-1 w-full p-4 overflow-y-auto select-text relative scrollbar-none-layout flex flex-col gap-6"
+                      onMouseEnter={() => setScrollPhase('paused')}
+                      onMouseLeave={() => setScrollPhase('scrolling')}
                     >
-                      {activePdfNotice.pdfPages && activePdfNotice.pdfPages.length > 0 ? (
-                        activePdfNotice.pdfPages.map((page, idx) => (
+                      {/* 1. Loading state for dynamic PDF rendering */}
+                      {isPdfLoading && (
+                        <div className="w-full min-h-[300px] flex flex-col items-center justify-center text-slate-400 gap-3">
+                          <div className="w-8 h-8 rounded-full border-2 border-t-cyan-400 border-slate-700 animate-spin" />
+                          <span className="text-xs font-mono text-slate-300">Loading Official Document...</span>
+                        </div>
+                      )}
+
+                      {/* 2. Embedded iframe fallback (Google Drive /preview or native browser PDF viewer) */}
+                      {!isPdfLoading && dynamicPdfPages.length === 0 && pdfIframeUrl && (
+                        <div className="w-full flex-1 min-h-[420px] flex flex-col gap-2">
+                          <iframe
+                            src={pdfIframeUrl}
+                            title={activePdfNotice.originalFileName || activePdfNotice.title || 'Official PDF'}
+                            className="w-full flex-1 min-h-[420px] rounded-lg bg-white border border-slate-700/60 shadow-2xl"
+                            allow="autoplay"
+                          />
+                        </div>
+                      )}
+
+                      {/* 3. Error state if PDF rendering fails and no iframe URL is available */}
+                      {!isPdfLoading && !pdfIframeUrl && pdfLoadError && (
+                        <div className="w-full p-6 bg-slate-900/90 border border-rose-500/30 rounded-xl text-center flex flex-col items-center gap-2">
+                          <AlertTriangle className="w-6 h-6 text-rose-400" />
+                          <span className="text-xs font-semibold text-rose-300">{pdfLoadError}</span>
+                          {resolveNoticeDocumentUrl(activePdfNotice) && (
+                            <a 
+                              href={resolveNoticeDocumentUrl(activePdfNotice)} 
+                              target="_blank" 
+                              rel="noreferrer" 
+                              className="text-xs text-cyan-400 underline mt-1"
+                            >
+                              Download or View Original Document
+                            </a>
+                          )}
+                        </div>
+                      )}
+
+                      {/* 4. Dynamically rendered PDF pages directly from uploaded PDF */}
+                      {!isPdfLoading && dynamicPdfPages.length > 0 && (
+                        dynamicPdfPages.map((page, idx) => (
                           <div key={idx} className="circular-page-item w-full shrink-0 relative transition-transform duration-300">
-                            {page.pageImageUrl ? (
-                              /* Real Rasterized PDF Page Output */
-                              <div className="pdf-page w-full rounded shadow-2xl bg-white p-1 select-all">
-                                <img 
-                                  src={page.pageImageUrl} 
-                                  alt={`PDF Page ${idx + 1}`}
-                                  className="w-full h-auto block rounded-sm"
-                                  referrerPolicy="no-referrer"
-                                />
-                              </div>
-                            ) : (
-                              /* Simulated Circular Page Template Fallback */
-                              <div className="pdf-page w-full min-h-full rounded shadow-2xl bg-white text-slate-800 p-8 flex flex-col gap-4 font-mono select-all text-left">
-                                
-                                {/* Mock Official Institutional Header Letterhead */}
-                                <div className="text-center pb-2 border-b-2 border-slate-300 w-full">
-                                  <h4 className="text-xs font-extrabold text-blue-900 font-sans tracking-tight leading-none uppercase">
-                                    NBKR Institute of Science & Technology
-                                  </h4>
-                                  <span className="text-[7px] text-slate-500 tracking-wider">VIDYANAGAR, NELLORE DISTRICT, AP - 524413</span>
-                                  
-                                  <div className="flex justify-between items-center text-[7px] mt-2 block font-normal text-slate-500 border-t border-dashed border-slate-300 pt-1 italic">
-                                    <span>Ref: NBKRIST/{currentDept}/CIRCULAR/2026</span>
-                                    <span>Date: 10th June 2026</span>
-                                  </div>
-                                </div>
-
-                                {/* Document Content Block */}
-                                <div className="space-y-3 flex-1 min-h-[180px]">
-                                  <div className="text-[10px] font-extrabold text-slate-900 border-b border-slate-100 pb-1 uppercase tracking-tight text-center leading-tight">
-                                    {page.title || activePdfNotice.title}
-                                  </div>
-                                  
-                                  <div className="space-y-2 text-[9px] text-slate-700 leading-relaxed text-justify px-1 antialiased font-sans font-medium whitespace-pre-wrap">
-                                    {page.content.map((paragraph, i) => (
-                                      <p key={i} className="indent-4 leading-normal">
-                                        {paragraph}
-                                      </p>
-                                    ))}
-                                  </div>
-                                </div>
-
-                                {/* Stamp & Approval signature */}
-                                <div className="flex justify-between items-end border-t border-slate-100 pt-2 mt-auto">
-                                  <div className="border border-emerald-600 rounded bg-emerald-50 px-2 py-0.5 text-[7px] font-sans font-extrabold text-emerald-800 uppercase tracking-widest rotate-[-5deg]">
-                                    APPROVED ADMIN
-                                  </div>
-                                  <div className="text-right text-[8px] font-bold text-slate-900 flex flex-col items-end leading-none font-sans">
-                                    <span className="font-serif italic font-light opacity-80 h-3 leading-none">V. R. Prasad</span>
-                                    <span className="border-t border-slate-400 mt-1 pt-0.5 uppercase tracking-tighter text-[7px]">REGISTRAR / DIRECTOR</span>
-                                  </div>
-                                </div>
-
-                              </div>
-                            )}
+                            <div className="pdf-page w-full rounded shadow-2xl bg-white p-1 select-all">
+                              <img 
+                                src={page.dataUrl} 
+                                alt={`PDF Page ${page.pageNumber}`}
+                                className="w-full h-auto block rounded-sm shadow-md"
+                                referrerPolicy="no-referrer"
+                              />
+                            </div>
                           </div>
                         ))
-                      ) : (
-                        /* Simulated Circular Page Template Fallback for Single / Empty PDFs */
-                        <div className="circular-page-item w-full shrink-0 relative">
-                          <div className="pdf-page w-full min-h-full rounded shadow-2xl bg-white text-slate-800 p-8 flex flex-col gap-4 font-mono select-all text-left">
-                            
-                            {/* Mock Official Institutional Header Letterhead */}
-                            <div className="text-center pb-2 border-b-2 border-slate-300 w-full">
-                              <h4 className="text-xs font-extrabold text-blue-900 font-sans tracking-tight leading-none uppercase">
-                                NBKR Institute of Science & Technology
-                              </h4>
-                              <span className="text-[7px] text-slate-500 tracking-wider">VIDYANAGAR, NELLORE DISTRICT, AP - 524413</span>
-                              
-                              <div className="flex justify-between items-center text-[7px] mt-2 block font-normal text-slate-500 border-t border-dashed border-slate-300 pt-1 italic">
-                                <span>Ref: NBKRIST/{currentDept}/CIRCULAR/2026</span>
-                                <span>Date: 10th June 2026</span>
-                              </div>
-                            </div>
+                      )}
 
-                            {/* Document Content Block */}
-                            <div className="space-y-3 flex-1 min-h-[180px]">
-                              <div className="text-[10px] font-extrabold text-slate-900 border-b border-slate-100 pb-1 uppercase tracking-tight text-center leading-tight">
-                                {activePdfNotice.title}
-                              </div>
-                              
-                              <div className="space-y-2 text-[9px] text-slate-700 leading-relaxed text-justify px-1 antialiased font-sans font-medium whitespace-pre-wrap">
-                                <p className="indent-4 leading-normal">
-                                  {(activePdfNotice as any).description || activePdfNotice.title || "Official electronic circular attachment."}
-                                </p>
-                              </div>
+                      {/* 5. Pre-rasterized PDF pages from notice upload */}
+                      {!isPdfLoading && !pdfIframeUrl && dynamicPdfPages.length === 0 && activePdfNotice.pdfPages && activePdfNotice.pdfPages.length > 0 && activePdfNotice.pdfPages[0].pageImageUrl && (
+                        activePdfNotice.pdfPages.map((page, idx) => (
+                          <div key={idx} className="circular-page-item w-full shrink-0 relative transition-transform duration-300">
+                            <div className="pdf-page w-full rounded shadow-2xl bg-white p-1 select-all">
+                              <img 
+                                src={page.pageImageUrl} 
+                                alt={`PDF Page ${idx + 1}`}
+                                className="w-full h-auto block rounded-sm shadow-md"
+                                referrerPolicy="no-referrer"
+                              />
                             </div>
-
-                            {/* Stamp & Approval signature */}
-                            <div className="flex justify-between items-end border-t border-slate-100 pt-2 mt-auto">
-                              <div className="border border-emerald-600 rounded bg-emerald-50 px-2 py-0.5 text-[7px] font-sans font-extrabold text-emerald-800 uppercase tracking-widest rotate-[-5deg]">
-                                APPROVED ADMIN
-                              </div>
-                              <div className="text-right text-[8px] font-bold text-slate-900 flex flex-col items-end leading-none font-sans">
-                                <span className="font-serif italic font-light opacity-80 h-3 leading-none">V. R. Prasad</span>
-                                <span className="border-t border-slate-400 mt-1 pt-0.5 uppercase tracking-tighter text-[7px]">REGISTRAR / DIRECTOR</span>
-                              </div>
-                            </div>
-
                           </div>
-                        </div>
+                        ))
+                      )}
+
+                      {/* 6. ONLY for simulated/demo notices without uploaded PDF or iframe: render the institutional letterhead template */}
+                      {!isPdfLoading && !pdfIframeUrl && dynamicPdfPages.length === 0 && !activePdfNotice.pdfUrl && (!activePdfNotice.pdfPages || !activePdfNotice.pdfPages[0]?.pageImageUrl) && (
+                        (activePdfNotice.pdfPages && activePdfNotice.pdfPages.length > 0 ? activePdfNotice.pdfPages : [{
+                          pageNumber: 1,
+                          title: activePdfNotice.title,
+                          content: [(activePdfNotice as any).description || activePdfNotice.title || "Official electronic circular attachment."]
+                        }]).map((page, idx) => (
+                          <div key={idx} className="circular-page-item w-full shrink-0 relative transition-transform duration-300">
+                            <div className="pdf-page w-full min-h-full rounded shadow-2xl bg-white text-slate-800 p-8 flex flex-col gap-4 font-mono select-all text-left">
+                              {/* Mock Official Institutional Header Letterhead */}
+                              <div className="text-center pb-2 border-b-2 border-slate-300 w-full">
+                                <h4 className="text-xs font-extrabold text-blue-900 font-sans tracking-tight leading-none uppercase">
+                                  NBKR Institute of Science & Technology
+                                </h4>
+                                <span className="text-[7px] text-slate-500 tracking-wider">VIDYANAGAR, NELLORE DISTRICT, AP - 524413</span>
+                                
+                                <div className="flex justify-between items-center text-[7px] mt-2 block font-normal text-slate-500 border-t border-dashed border-slate-300 pt-1 italic">
+                                  <span>Ref: NBKRIST/{currentDept}/CIRCULAR/2026</span>
+                                  <span>Date: 10th June 2026</span>
+                                </div>
+                              </div>
+
+                              {/* Document Content Block */}
+                              <div className="space-y-3 flex-1 min-h-[180px]">
+                                <div className="text-[10px] font-extrabold text-slate-900 border-b border-slate-100 pb-1 uppercase tracking-tight text-center leading-tight">
+                                  {page.title || activePdfNotice.title}
+                                </div>
+                                
+                                <div className="space-y-2 text-[9px] text-slate-700 leading-relaxed text-justify px-1 antialiased font-sans font-medium whitespace-pre-wrap">
+                                  {page.content.map((paragraph, i) => (
+                                    <p key={i} className="indent-4 leading-normal">
+                                      {paragraph}
+                                    </p>
+                                  ))}
+                                </div>
+                              </div>
+
+                              {/* Stamp & Approval signature */}
+                              <div className="flex justify-between items-end border-t border-slate-100 pt-2 mt-auto">
+                                <div className="border border-emerald-600 rounded bg-emerald-50 px-2 py-0.5 text-[7px] font-sans font-extrabold text-emerald-800 uppercase tracking-widest rotate-[-5deg]">
+                                  APPROVED ADMIN
+                                </div>
+                                <div className="text-right text-[8px] font-bold text-slate-900 flex flex-col items-end leading-none font-sans">
+                                  <span className="font-serif italic font-light opacity-80 h-3 leading-none">V. R. Prasad</span>
+                                  <span className="border-t border-slate-400 mt-1 pt-0.5 uppercase tracking-tighter text-[7px]">REGISTRAR / DIRECTOR</span>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        ))
                       )}
                     </div>
 
                     {/* Integrated QR Scan-Drawer Footer */}
                     {(() => {
-                      const activeDocUrl = resolveNoticeDocumentUrl(activePdfNotice);
+                      const activePdfUrl = resolveNoticeDocumentUrl(activePdfNotice);
                       return (
                         <div className="p-4 bg-slate-950/65 border-t border-white/5 flex items-center justify-between z-10">
                           <div className="flex-1 pr-3">
-                            <div className={`${activeDocUrl ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' : 'bg-slate-800/50 border-slate-700/50 text-slate-400'} border rounded px-2.5 py-1 inline-flex items-center gap-1 shrink-0`}>
-                              <span className={`w-1.5 h-1.5 rounded-full ${activeDocUrl ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'} inline-block`} />
+                            <div className={`${activePdfUrl ? 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' : 'bg-slate-800/50 border-slate-700/50 text-slate-400'} border rounded px-2.5 py-1 inline-flex items-center gap-1 shrink-0`}>
+                              <span className={`w-1.5 h-1.5 rounded-full ${activePdfUrl ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'} inline-block`} />
                               <span className="text-[9px] font-bold font-mono">
-                                {activeDocUrl ? 'QR SYNCHRONIZED' : 'QR NOT LINKED'}
+                                {activePdfUrl ? 'OFFICIAL PDF READY' : 'NO PDF ATTACHED'}
                               </span>
                             </div>
                             <p className="text-xs font-bold text-slate-200 mt-1.5 truncate max-w-[200px]">
                               {activePdfNotice.title}
                             </p>
-                            <p className="text-[8px] font-mono text-slate-400 leading-tight">
-                              {activeDocUrl
-                                ? 'Aim smartphone lens at the panel code to instantly load full PDF schedules on-the-go.'
+                            {activePdfNotice.driveEmail && (
+                              <p className="text-[9px] font-mono text-indigo-300 mt-0.5 truncate">
+                                Uploaded to: <span className="font-semibold text-white">{activePdfNotice.driveEmail}</span>
+                              </p>
+                            )}
+                            <p className="text-[8px] font-mono text-slate-400 leading-tight mt-0.5">
+                              {activePdfUrl
+                                ? 'Aim smartphone lens at the QR code to open the public document directly.'
                                 : 'Notice displayed on screen. Awaiting downloadable document attachment.'}
                             </p>
                           </div>
 
-                          {/* Display QR code */}
-                          <CollegeQRCode value={activeDocUrl || ''} size={90} />
+                          {/* Display QR code matching the resolved document URL */}
+                          <CollegeQRCode value={activePdfUrl} size={90} />
                         </div>
                       );
                     })()}

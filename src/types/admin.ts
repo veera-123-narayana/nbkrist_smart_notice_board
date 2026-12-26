@@ -29,6 +29,10 @@ export interface Notice {
 
   pdfUrl?: string;
 
+  driveEmail?: string;
+
+  driveUrl?: string;
+
   uploadedBy: string;
 
   createdAt?: any;

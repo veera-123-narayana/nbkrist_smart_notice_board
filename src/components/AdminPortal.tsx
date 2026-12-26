@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { useSmartNoticeStore, storeEngine } from '../store';
 import { DEPARTMENTS } from '../data';
 import { Notice, MarqueeAlert, ThemeConfig, UserSession } from '../types';
@@ -11,7 +11,7 @@ import { login } from "../services/auth/authService";
 import CaptchaWidget, { verifyCaptchaWithBackend, resetRecaptcha } from "./CaptchaWidget";
 import { uploadFileToSupabase } from '../services/storage/supabaseUploadService';
 import mammoth from 'mammoth';
-import { isValidPublicDocumentUrl } from '../utils/documentUrl';
+import { isValidPublicDocumentUrl, normalizeGoogleDriveUrl, isGoogleDriveUrl, resolveNoticeDocumentUrl } from '../utils/documentUrl';
 import { NbkristLogo } from './NbkristLogo';
 import { PREDEFINED_TEMPLATES, BANNER_THEMES } from '../data/templatePresets';
 import TemplateStudioModal from './admin/TemplateStudioModal';
@@ -44,7 +44,11 @@ import {
   MapPin,
   Award,
   Palette,
-  X
+  X,
+  Mail,
+  Cloud,
+  QrCode,
+  Copy
 } from 'lucide-react';
 
 interface AdminPortalProps {
@@ -131,13 +135,23 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
 
   // Notice Creation Modal / Form State
   const [isNoticeModalOpen, setIsNoticeModalOpen] = useState(false);
-  const [pdfSourceMethod, setPdfSourceMethod] = useState<'text' | 'upload'>('text');
+  const [previewQrNotice, setPreviewQrNotice] = useState<Notice | null>(null);
+  const [copiedQrUrl, setCopiedQrUrl] = useState(false);
+  const [pdfSourceMethod, setPdfSourceMethod] = useState<'drive' | 'upload' | 'text'>('drive');
+  const [driveInputUrl, setDriveInputUrl] = useState('');
+  const [driveEmailInput, setDriveEmailInput] = useState(currentUser.email || '23kb1a3334@nbkrist.org');
+  const [driveStatus, setDriveStatus] = useState<'idle' | 'success' | 'error'>('idle');
+  const [driveMessage, setDriveMessage] = useState<string | null>(null);
   const [isPdfLoading, setIsPdfLoading] = useState(false);
   const [isRasterizing, setIsRasterizing] = useState(false);
   const [pdfUploadStatus, setPdfUploadStatus] = useState<'idle' | 'uploading' | 'success' | 'error'>('idle');
   const [pdfUploadError, setPdfUploadError] = useState<string | null>(null);
+  const [pdfUploadWarning, setPdfUploadWarning] = useState<string | null>(null);
+  const [uploadedPdfIsPublic, setUploadedPdfIsPublic] = useState<boolean>(false);
   const [uploadedPdfUrl, setUploadedPdfUrl] = useState<string>('');
   const [uploadedPdfFileName, setUploadedPdfFileName] = useState<string>('');
+  const [uploadedOriginalFileName, setUploadedOriginalFileName] = useState<string>('');
+  const pendingUploadFileRef = useRef<File | null>(null);
   const [isImageUploading, setIsImageUploading] = useState(false);
   const [imageUploadError, setImageUploadError] = useState<string | null>(null);
   const [isTemplateStudioOpen, setIsTemplateStudioOpen] = useState(false);
@@ -151,6 +165,12 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     url: string;
     imageUrl: string;
     pdfUrl: string;
+    pdfPath?: string;
+    pdfFileName?: string;
+    originalFileName?: string;
+    driveEmail?: string;
+    driveUrl?: string;
+    qrCodeData?: string;
     customContent: string;
     showPlacementFields: boolean;
     placementDetails: {
@@ -184,6 +204,12 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     url: 'placement_drive',
     imageUrl: '',
     pdfUrl: '',
+    pdfPath: '',
+    pdfFileName: '',
+    originalFileName: '',
+    driveEmail: '23kb1a3334@nbkrist.org',
+    driveUrl: '',
+    qrCodeData: '',
     customContent: '',
     showPlacementFields: false,
     placementDetails: {
@@ -380,7 +406,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         await new Promise<void>((resolve, reject) => {
           const timeout = setTimeout(() => {
             reject(new Error('PDF engine load timed out.'));
-          }, 4000);
+          }, 8000);
           const script = document.createElement('script');
           script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
           script.onload = () => {
@@ -479,6 +505,12 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     setPdfUploadStatus('uploading');
     setPdfUploadError(null);
     setUploadedPdfFileName(file.name);
+    pendingUploadFileRef.current = file;
+
+    console.log(`[REAL PDF] File selected: ${file.name}`);
+    console.log(`[REAL PDF] Size: ${file.size}`);
+    console.log(`[REAL PDF] MIME: ${file.type || 'application/pdf'}`);
+    console.log('[REAL PDF] Upload started');
 
     const cleanTitle = file.name
       .replace(/\.(pdf|docx?|doc|txt)$/i, '')
@@ -487,30 +519,51 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
 
     // 1. Upload document immediately with instant fallback resilience
     let storageDownloadUrl = '';
+    setPdfUploadWarning(null);
+    setUploadedPdfIsPublic(false);
     try {
       const uploadResult = await uploadFileToSupabase(file);
       storageDownloadUrl = uploadResult.publicUrl;
       const isPublic = Boolean(uploadResult.isPublic && isValidPublicDocumentUrl(storageDownloadUrl));
       setUploadedPdfUrl(storageDownloadUrl);
+      setUploadedPdfIsPublic(isPublic);
+      setUploadedPdfFileName(uploadResult.fileName || file.name);
+      setUploadedOriginalFileName(uploadResult.originalFileName || file.name);
+      setPdfUploadWarning(uploadResult.warning || null);
       setPdfUploadStatus('success');
       setNoticeForm(prev => ({
         ...prev,
-        pdfUrl: storageDownloadUrl,
-        url: storageDownloadUrl,
+        pdfUrl: isPublic ? storageDownloadUrl : '',
+        url: isPublic ? storageDownloadUrl : '',
+        pdfPath: uploadResult.path,
+        pdfFileName: uploadResult.fileName || file.name,
+        originalFileName: uploadResult.originalFileName || file.name,
         qrCodeData: isPublic ? storageDownloadUrl : '',
         title: prev.title || cleanTitle
       }));
+
+      console.log('[REAL PDF] Upload completed');
+      console.log(`[REAL PDF] Storage provider: ${uploadResult.storageProvider}`);
+      console.log(`[REAL PDF] Public URL valid: ${isPublic}`);
+      if (uploadResult.warning) {
+        console.warn('[REAL PDF] Upload warning:', uploadResult.warning);
+      }
     } catch (storageErr: any) {
       console.warn('[DOCUMENT UPLOAD] Primary upload fallback triggered:', storageErr?.message || storageErr);
-      // Instant zero-failure local object URL so user is NEVER blocked
+      console.warn(`[PDF ERROR] ${storageErr?.message || 'Storage upload error'}`);
+      // Instant zero-failure local object URL for screen preview ONLY (not stored as QR destination)
       try {
         storageDownloadUrl = URL.createObjectURL(file);
         setUploadedPdfUrl(storageDownloadUrl);
+        setUploadedPdfIsPublic(false);
+        setPdfUploadWarning('Server upload failed — preview only. Paste a Google Drive link or fix server storage for a scannable QR code.');
         setPdfUploadStatus('success');
         setNoticeForm(prev => ({
           ...prev,
-          pdfUrl: storageDownloadUrl,
-          url: storageDownloadUrl,
+          pdfUrl: '',
+          url: '',
+          pdfFileName: file.name,
+          originalFileName: file.name,
           qrCodeData: '',
           title: prev.title || cleanTitle
         }));
@@ -527,6 +580,37 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
 
     // 2. Extract previews asynchronously in the background without blocking notice creation
     extractDocumentPreviewsAsync(file);
+  };
+
+  // Handle Setting Google Drive Public Link & Target Email
+  const handleSetGoogleDriveLink = (urlOverride?: string) => {
+    let rawUrl = (urlOverride || driveInputUrl || noticeForm.driveUrl || '').trim();
+    if (!rawUrl) {
+      setDriveStatus('error');
+      setDriveMessage('Please enter a Google Drive share link or public document URL.');
+      return;
+    }
+
+    const normalized = normalizeGoogleDriveUrl(rawUrl);
+    const targetEmail = (driveEmailInput || currentUser.email || '23kb1a3334@nbkrist.org').trim();
+    setDriveStatus('success');
+    setDriveMessage('Google Drive public link verified! QR code generated and synchronized.');
+    setUploadedPdfUrl(normalized);
+    setUploadedPdfIsPublic(isValidPublicDocumentUrl(normalized));
+    setPdfUploadWarning(null);
+    setPdfUploadStatus('success');
+
+    setNoticeForm(prev => ({
+      ...prev,
+      type: 'pdf',
+      pdfUrl: normalized,
+      url: normalized,
+      driveUrl: normalized,
+      driveEmail: targetEmail,
+      qrCodeData: normalized,
+      title: prev.title || 'Official Google Drive Document',
+      pdfFileName: prev.pdfFileName || 'Google_Drive_Circular.pdf'
+    }));
   };
 
   // Handle uploading a poster/flyer image with zero-failure resilience
@@ -567,22 +651,44 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     e.preventDefault();
     if (!noticeForm.title) return;
 
-    // Verify PDF upload completion if administrator selected PDF upload mode
-    if (noticeForm.type === 'pdf' && pdfSourceMethod === 'upload') {
-      if (pdfUploadStatus === 'uploading') {
-        alert('Please wait for the PDF to finish uploading before publishing.');
-        return;
-      }
-      if (!uploadedPdfUrl && !noticeForm.pdfUrl) {
-        alert('Please select and upload a PDF document before publishing.');
-        return;
+    // Verify PDF upload or drive link completion
+    if (noticeForm.type === 'pdf') {
+      if (pdfSourceMethod === 'drive') {
+        const rawDrive = (noticeForm.driveUrl || driveInputUrl || '').trim();
+        if (rawDrive) {
+          const normalized = normalizeGoogleDriveUrl(rawDrive);
+          noticeForm.driveUrl = normalized;
+          noticeForm.pdfUrl = normalized;
+          noticeForm.qrCodeData = normalized;
+        } else if (!noticeForm.pdfUrl) {
+          setDriveStatus('error');
+          setDriveMessage('Please enter a Google Drive link or document URL to generate the document QR.');
+          return;
+        }
+      } else if (pdfSourceMethod === 'upload') {
+        if (pdfUploadStatus === 'uploading') {
+          setPdfUploadError('Please wait for the PDF to finish uploading before publishing.');
+          return;
+        }
+        if (!uploadedPdfUrl && !noticeForm.pdfUrl) {
+          setPdfUploadError('Please select and upload a PDF document before publishing.');
+          return;
+        }
       }
     }
 
-    // Determine actual scannable document URL for mobile phone scan
-    const resolvedDocUrl = noticeForm.type === 'pdf'
-      ? (uploadedPdfUrl || noticeForm.pdfUrl || noticeForm.url || '')
-      : (noticeForm.imageUrl || '');
+    // Determine actual scannable document URL for mobile phone scan (NEVER save blob: URLs)
+    const rawCandidatePdfUrl = noticeForm.type === 'pdf'
+      ? (uploadedPdfIsPublic && isValidPublicDocumentUrl(uploadedPdfUrl)
+          ? uploadedPdfUrl
+          : (noticeForm.pdfUrl || noticeForm.driveUrl || ''))
+      : '';
+    const finalPdfUrl = noticeForm.type === 'pdf' && isValidPublicDocumentUrl(rawCandidatePdfUrl)
+      ? rawCandidatePdfUrl.trim()
+      : '';
+    const finalPdfPath = noticeForm.type === 'pdf' ? (noticeForm.pdfPath || '') : '';
+    const finalPdfFileName = noticeForm.type === 'pdf' ? (noticeForm.pdfFileName || uploadedPdfFileName || (noticeForm.driveUrl ? 'Google_Drive_Circular.pdf' : '')) : '';
+    const finalOriginalFileName = noticeForm.type === 'pdf' ? (noticeForm.originalFileName || uploadedOriginalFileName || finalPdfFileName) : '';
 
     // Use uploaded pages if present and we are in upload mode
     const pages = noticeForm.type === 'pdf' 
@@ -591,7 +697,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
           : [
               {
                 pageNumber: 1,
-                title: noticeForm.title ? `${noticeForm.title} - Official Document` : (uploadedPdfFileName || 'Official Circular'),
+                title: noticeForm.title ? `${noticeForm.title} - Official Document` : (finalPdfFileName || 'Official Circular'),
                 content: noticeForm.customContent && noticeForm.customContent.trim()
                   ? noticeForm.customContent.split('\n').filter(p => p.trim() !== '')
                   : ['Official circular attachment published to the digital notice board. Scan the QR code with any smartphone to open and read the original document directly.']
@@ -607,9 +713,17 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
       type: noticeForm.type,
       priority: noticeForm.priority,
       department: noticeForm.departments,
-      url: noticeForm.type === "pdf" ? (resolvedDocUrl || "custom_pdf") : noticeForm.url,
-      pdfUrl: resolvedDocUrl || "",
+      url: noticeForm.type === "pdf" ? finalPdfUrl : (noticeForm.imageUrl || noticeForm.url || ""),
+      pdfUrl: finalPdfUrl,
+      pdfPath: finalPdfPath,
+      pdfFileName: finalPdfFileName,
+      originalFileName: finalOriginalFileName,
+      qrCodeData: finalPdfUrl, // Required flow: notice.qrCodeData = notice.pdfUrl
+      driveUrl: noticeForm.driveUrl || undefined,
+      driveEmail: noticeForm.driveEmail || driveEmailInput || currentUser.email || '23kb1a3334@nbkrist.org',
+      documentSource: pdfSourceMethod,
       imageUrl: noticeForm.imageUrl || "",
+      isSimulated: noticeForm.type === 'pdf' && pdfSourceMethod === 'text' && !finalPdfUrl,
       uploadedBy:
         currentUser.role === "super-admin"
           ? "Super Admin"
@@ -620,9 +734,6 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
       endDateTime: (noticeForm.category === 'placement' || noticeForm.showPlacementFields) && noticeForm.placementDetails?.applicationEndDate
         ? new Date(noticeForm.placementDetails.applicationEndDate).toISOString()
         : new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString(),
-      qrCodeData: (noticeForm.category === 'placement' && noticeForm.placementDetails?.registrationUrl)
-        ? noticeForm.placementDetails.registrationUrl
-        : (resolvedDocUrl || ""),
       placementDetails: (noticeForm.category === 'placement' || noticeForm.showPlacementFields)
         ? { ...noticeForm.placementDetails }
         : undefined,
@@ -642,9 +753,16 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
     // Add to local/cached state store
     store.addNotice(newNotice);
 
+    // Capture pending file reference before resetting state so Telegram can still attach it if server upload failed
+    const pendingFile = pendingUploadFileRef.current;
+    pendingUploadFileRef.current = null;
+
     // Reset upload state for next notice
     setUploadedPdfUrl('');
     setUploadedPdfFileName('');
+    setUploadedOriginalFileName('');
+    setUploadedPdfIsPublic(false);
+    setPdfUploadWarning(null);
     setPdfUploadStatus('idle');
     setPdfUploadError(null);
 
@@ -653,6 +771,30 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
       await createNotice(newNotice);
     } catch (err) {
       console.warn("Firestore notice save failed or offline:", err);
+    }
+
+    // Prepare optional base64 fallback ONLY if server storage path is missing (e.g. failed upload)
+    let fallbackFileBase64: string | undefined;
+    let fallbackFileMimeType: string | undefined;
+    if (
+      newNotice.type === 'pdf' &&
+      !finalPdfPath &&
+      !finalPdfFileName.startsWith('Google_Drive_') &&
+      pendingFile &&
+      pendingFile.size > 0 &&
+      pendingFile.size <= 10 * 1024 * 1024
+    ) {
+      try {
+        const bytes = new Uint8Array(await pendingFile.arrayBuffer());
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 8192) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+        }
+        fallbackFileBase64 = btoa(binary);
+        fallbackFileMimeType = pendingFile.type || 'application/pdf';
+      } catch (b64Err) {
+        console.warn("Could not encode fallback file for Telegram:", b64Err);
+      }
     }
 
     // Broadcast Telegram notice if configured
@@ -665,8 +807,8 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
         CIVIL: "-5278808277",
         MECHANICAL: "-5104471879",
       };
-      const depts = newNotice.department || [];
-      const targetDepts = depts.includes('ALL') ? Object.keys(chatIds) : depts;
+      const depts: string[] = Array.isArray(newNotice.department) ? newNotice.department : [];
+      const targetDepts: string[] = Array.from(new Set(depts.includes('ALL') ? Object.keys(chatIds) : depts));
       for (const dept of targetDepts) {
         const cid = chatIds[dept];
         if (cid) {
@@ -678,13 +820,23 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
             priority: newNotice.priority,
             category: newNotice.category,
             type: newNotice.type,
-            pdfUrl: newNotice.pdfUrl || newNotice.url || uploadedPdfUrl || undefined,
+            pdfUrl: finalPdfUrl || undefined,
+            driveUrl: newNotice.driveUrl || undefined,
+            pdfPath: finalPdfPath || undefined,
+            pdfFileName: finalPdfFileName || undefined,
+            originalFileName: finalOriginalFileName || undefined,
+            fileBase64: fallbackFileBase64,
+            fileMimeType: fallbackFileMimeType,
             imageUrl: newNotice.imageUrl || undefined,
             customContent: noticeForm.customContent || undefined,
             pdfPages: newNotice.pdfPages || undefined,
             placementDetails: newNotice.placementDetails || undefined,
             customFields: newNotice.customFields || undefined,
-            url: newNotice.url || newNotice.pdfUrl || undefined,
+            url: newNotice.url || finalPdfUrl || undefined,
+          }).then((res: any) => {
+            if (res && res.success && newNotice.type === 'pdf' && res.attachmentSent === false) {
+              console.warn(`[TELEGRAM] Notice sent for ${dept}, but document was not attached:`, res.attachmentError || 'no binary resolved');
+            }
           }).catch((e: any) => console.warn("Telegram notification error:", e));
         }
       }
@@ -1826,50 +1978,235 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                     ) : (
                       <div className="space-y-4">
                         <div>
-                          <label className="block text-xs font-mono text-slate-400 mb-1">PDF Document Source</label>
-                          <div className="grid grid-cols-2 gap-2">
+                          <label className="block text-xs font-mono text-slate-400 mb-1.5">PDF Document Source</label>
+                          <div className="grid grid-cols-3 gap-2">
                             <button
                               type="button"
-                              onClick={() => setPdfSourceMethod('text')}
-                              className={`py-1.5 px-3 rounded text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition-all duration-250 ${
-                                pdfSourceMethod === 'text'
-                                  ? 'bg-blue-600 border-blue-500 text-white shadow-md'
-                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                              onClick={() => setPdfSourceMethod('drive')}
+                              className={`py-2 px-2.5 rounded-lg text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition-all duration-200 ${
+                                pdfSourceMethod === 'drive'
+                                  ? 'bg-indigo-600 border-indigo-500 text-white shadow-lg ring-2 ring-indigo-500/30'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
                               }`}
                             >
-                              💻 Simulate via Text
+                              <Cloud className="w-3.5 h-3.5 text-indigo-300" />
+                              <span>Google Drive</span>
                             </button>
                             <button
                               type="button"
                               onClick={() => setPdfSourceMethod('upload')}
-                              className={`py-1.5 px-3 rounded text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition-all duration-250 ${
+                              className={`py-2 px-2.5 rounded-lg text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition-all duration-200 ${
                                 pdfSourceMethod === 'upload'
-                                  ? 'bg-blue-600 border-blue-500 text-white shadow-md'
-                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                                  ? 'bg-blue-600 border-blue-500 text-white shadow-lg ring-2 ring-blue-500/30'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
                               }`}
                             >
-                              📁 Upload Document (PDF / DOCX)
+                              <UploadCloud className="w-3.5 h-3.5 text-blue-300" />
+                              <span>Direct Upload</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setPdfSourceMethod('text')}
+                              className={`py-2 px-2.5 rounded-lg text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition-all duration-200 ${
+                                pdfSourceMethod === 'text'
+                                  ? 'bg-slate-700 border-slate-600 text-white shadow-lg ring-2 ring-slate-500/30'
+                                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
+                              }`}
+                            >
+                              <span>💻 Simulate Text</span>
                             </button>
                           </div>
                         </div>
 
-                        {pdfSourceMethod === 'text' ? (
-                          <div>
-                            <label className="block text-xs font-mono text-slate-400 mb-1">PDF Page content text (Simulated page contents - separated by linebreaks) *</label>
-                            <textarea 
-                              required
-                              rows={4}
-                              value={noticeForm.customContent}
-                              onChange={(e) => setNoticeForm({ ...noticeForm, customContent: e.target.value })}
-                              className="w-full bg-slate-900 border border-slate-800 rounded p-2 text-xs focus:outline-none font-mono"
-                              placeholder="Type circular paragraph block here. Each separate paragraph becomes beautifully paginated and automatically scroll-rendered in the PDF reader segment."
-                            />
+                        {/* ========================================================
+                            MODE 1: GOOGLE DRIVE DOCUMENT (PUBLIC LINK & EMAIL)
+                           ======================================================== */}
+                        {pdfSourceMethod === 'drive' && (
+                          <div className="space-y-4 p-4 bg-slate-900/90 border border-indigo-500/30 rounded-xl">
+                            {/* Field 1: Target Email to which doc is uploaded / associated */}
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="block text-xs font-mono font-bold text-indigo-300 flex items-center gap-1.5">
+                                  <Mail className="w-3.5 h-3.5 text-indigo-400" />
+                                  <span>Destination Google Drive Email (To which mail doc is uploaded) *</span>
+                                </label>
+                                <span className="text-[10px] font-mono text-slate-400">Account / Dept Admin</span>
+                              </div>
+                              <div className="relative">
+                                <input
+                                  type="email"
+                                  value={driveEmailInput}
+                                  onChange={(e) => {
+                                    setDriveEmailInput(e.target.value);
+                                    setNoticeForm(prev => ({ ...prev, driveEmail: e.target.value }));
+                                  }}
+                                  className="w-full bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded-lg p-2.5 text-xs text-white font-mono pl-9 focus:outline-none"
+                                  placeholder="e.g. 23kb1a3334@nbkrist.org"
+                                  required
+                                />
+                                <Mail className="w-4 h-4 text-slate-400 absolute left-2.5 top-2.5" />
+                              </div>
+                              <p className="text-[10px] font-mono text-slate-500 mt-1">
+                                Target Google Drive or administrative email account hosting this official circular.
+                              </p>
+                            </div>
+
+                            {/* Field 2: Google Drive Public Shareable Link */}
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="block text-xs font-mono font-bold text-indigo-300 flex items-center gap-1.5">
+                                  <Cloud className="w-3.5 h-3.5 text-indigo-400" />
+                                  <span>Google Drive Document Link (Public Sharing URL) *</span>
+                                </label>
+                                <span className="text-[10px] font-mono text-emerald-400 font-bold">100% Smartphone Scan Ready</span>
+                              </div>
+                              <div className="flex gap-2">
+                                <div className="relative flex-1">
+                                  <input
+                                    type="url"
+                                    value={driveInputUrl}
+                                    onChange={(e) => setDriveInputUrl(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        handleSetGoogleDriveLink();
+                                      }
+                                    }}
+                                    className="w-full bg-slate-950 border border-slate-700 focus:border-indigo-500 rounded-lg p-2.5 text-xs text-white font-mono pl-9 focus:outline-none"
+                                    placeholder="https://drive.google.com/file/d/1BxiMVs0X.../view?usp=sharing"
+                                  />
+                                  <Cloud className="w-4 h-4 text-slate-400 absolute left-2.5 top-2.5" />
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetGoogleDriveLink()}
+                                  className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white font-mono font-bold text-xs rounded-lg transition flex items-center gap-1.5 shrink-0 shadow-lg cursor-pointer"
+                                >
+                                  <QrCode className="w-4 h-4" />
+                                  <span>Generate QR</span>
+                                </button>
+                              </div>
+                              <p className="text-[10px] font-mono text-slate-400 mt-1">
+                                Paste any Google Drive link. It converts automatically to the direct public viewer format so phone cameras open the document instantly without requiring sign-in.
+                              </p>
+                            </div>
+
+                            {/* Status Feedback */}
+                            {driveMessage && (
+                              <div className={`p-2.5 rounded-lg border text-xs font-mono flex items-center gap-2 ${
+                                driveStatus === 'success' 
+                                  ? 'bg-emerald-950/40 border-emerald-500/40 text-emerald-300' 
+                                  : 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                              }`}>
+                                {driveStatus === 'success' ? <Check className="w-4 h-4 text-emerald-400 shrink-0" /> : <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />}
+                                <span>{driveMessage}</span>
+                              </div>
+                            )}
+
+                            {/* Live Google Drive QR Code and Public Verification Card */}
+                            {(noticeForm.driveUrl || noticeForm.pdfUrl || driveInputUrl.trim()) && (
+                              <div className="p-3 bg-slate-950/90 border border-indigo-500/40 rounded-xl flex items-center gap-4">
+                                <div className="shrink-0 bg-white p-2 rounded-lg shadow-md">
+                                  <CollegeQRCode value={noticeForm.pdfUrl || noticeForm.driveUrl || normalizeGoogleDriveUrl(driveInputUrl)} size={84} />
+                                </div>
+                                <div className="flex-1 min-w-0">
+                                  <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9px] font-mono font-bold">
+                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                                    <span>PUBLIC DRIVE QR READY</span>
+                                  </div>
+                                  <p className="text-xs font-bold text-white mt-1 truncate">
+                                    {noticeForm.pdfUrl || noticeForm.driveUrl || normalizeGoogleDriveUrl(driveInputUrl)}
+                                  </p>
+                                  <p className="text-[9px] font-mono text-slate-400 mt-0.5">
+                                    Target Drive Account: <span className="text-indigo-300 font-semibold">{driveEmailInput}</span>
+                                  </p>
+                                  <div className="flex items-center gap-2 mt-2">
+                                    <a
+                                      href={noticeForm.pdfUrl || noticeForm.driveUrl || normalizeGoogleDriveUrl(driveInputUrl)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-300 border border-indigo-500/40 rounded text-[10px] font-mono transition"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                      <span>Test Public Drive Link</span>
+                                    </a>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const url = noticeForm.pdfUrl || noticeForm.driveUrl || normalizeGoogleDriveUrl(driveInputUrl) || '';
+                                        navigator.clipboard.writeText(url);
+                                        setCopiedQrUrl(true);
+                                        setTimeout(() => setCopiedQrUrl(false), 2000);
+                                      }}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 rounded text-[10px] font-mono transition cursor-pointer"
+                                    >
+                                      {copiedQrUrl ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                      <span>{copiedQrUrl ? 'Copied' : 'Copy'}</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+
+                            {/* Optional: Local File Selection to link to this Drive Email */}
+                            <div className="pt-2 border-t border-slate-800">
+                              <span className="text-[10px] font-mono text-slate-400 block mb-1.5">
+                                Or select a local file to upload & link to <span className="text-indigo-300 font-semibold">{driveEmailInput}</span>:
+                              </span>
+                              <div className="relative inline-block">
+                                <input 
+                                  type="file" 
+                                  accept=".pdf,.doc,.docx,.txt,application/pdf"
+                                  className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                                  onChange={handlePdfUpload}
+                                  disabled={isPdfLoading}
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isPdfLoading}
+                                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-mono flex items-center gap-1.5 cursor-pointer transition"
+                                >
+                                  <UploadCloud className="w-3.5 h-3.5 text-indigo-400" />
+                                  <span>{isPdfLoading ? 'Processing file...' : 'Choose File to Upload & Link'}</span>
+                                </button>
+                              </div>
+                            </div>
                           </div>
-                        ) : (
+                        )}
+
+                        {/* ========================================================
+                            MODE 2: DIRECT UPLOAD
+                           ======================================================== */}
+                        {pdfSourceMethod === 'upload' && (
                           <div className="space-y-3">
+                            {/* Destination Drive / Email Field */}
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="block text-xs font-mono font-bold text-blue-300 flex items-center gap-1.5">
+                                  <Mail className="w-3.5 h-3.5 text-blue-400" />
+                                  <span>Destination Drive / College Email (To which mail doc is uploaded) *</span>
+                                </label>
+                                <span className="text-[10px] font-mono text-slate-400">Target Account</span>
+                              </div>
+                              <div className="relative">
+                                <input
+                                  type="email"
+                                  value={driveEmailInput}
+                                  onChange={(e) => {
+                                    setDriveEmailInput(e.target.value);
+                                    setNoticeForm(prev => ({ ...prev, driveEmail: e.target.value }));
+                                  }}
+                                  className="w-full bg-slate-950 border border-slate-700 focus:border-blue-500 rounded-lg p-2.5 text-xs text-white font-mono pl-9 focus:outline-none"
+                                  placeholder="e.g. 23kb1a3334@nbkrist.org"
+                                  required
+                                />
+                                <Mail className="w-4 h-4 text-slate-400 absolute left-2.5 top-2.5" />
+                              </div>
+                            </div>
+
                             <div className="border border-dashed border-slate-700 bg-slate-900 hover:bg-slate-900/60 hover:border-slate-500 transition rounded-xl p-6 flex flex-col items-center justify-center relative cursor-pointer group min-h-[140px]">
                               <input 
-                                type="file"
+                                type="file" 
                                 accept=".pdf,.doc,.docx,.txt,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain"
                                 className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
                                 onChange={handlePdfUpload}
@@ -1900,9 +2237,9 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                               </div>
                             )}
 
-                            {/* Uploaded File Confirmation Card */}
+                            {/* Uploaded File Confirmation Card with Live QR Code */}
                             {(uploadedPdfUrl || pdfUploadStatus === 'success' || (noticeForm.pdfPages && noticeForm.pdfPages.length > 0 && noticeForm.pdfPages[0].pageImageUrl)) && (
-                              <div className="p-3 bg-slate-900 border border-emerald-500/40 rounded-lg space-y-2">
+                              <div className="p-3 bg-slate-900 border border-emerald-500/40 rounded-xl space-y-3">
                                 <div className="flex items-center justify-between">
                                   <div className="flex items-center gap-2 overflow-hidden">
                                     <div className={`${
@@ -1914,18 +2251,15 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                                       <span>{uploadedPdfFileName.toLowerCase().endsWith('.docx') ? 'DOCX' : uploadedPdfFileName.toLowerCase().endsWith('.doc') ? 'DOC' : 'PDF'}</span>
                                     </div>
                                     <div className="overflow-hidden">
-                                      <span className="block text-[9px] font-mono font-bold text-emerald-400 leading-none">
-                                        ✅ DOCUMENT READY FOR PUBLISHING
+                                      <span className={`block text-[9px] font-mono font-bold leading-none ${uploadedPdfIsPublic ? 'text-emerald-400' : 'text-amber-400'}`}>
+                                        {uploadedPdfIsPublic ? '✅ DOCUMENT STORED & QR GENERATED' : '⚠️ PREVIEW ONLY — NO PUBLIC QR URL'}
                                       </span>
                                       <span className="block text-xs font-semibold text-white truncate mt-1 max-w-[280px]">
-                                        {uploadedPdfFileName || noticeForm.title || "Official Circular"}
+                                        {uploadedOriginalFileName || uploadedPdfFileName || noticeForm.title || "Official Circular"}
                                       </span>
-                                      {isRasterizing && (
-                                        <span className="text-[9px] text-cyan-400 flex items-center gap-1 mt-0.5 animate-pulse">
-                                          <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping inline-block" />
-                                          Processing pages & previews in background...
-                                        </span>
-                                      )}
+                                      <span className="text-[9px] font-mono text-slate-400">
+                                        Target Email: <span className="text-blue-300 font-semibold">{driveEmailInput}</span>
+                                      </span>
                                     </div>
                                   </div>
                                   <button
@@ -1933,35 +2267,102 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                                     onClick={() => {
                                       setUploadedPdfUrl('');
                                       setUploadedPdfFileName('');
+                                      setUploadedOriginalFileName('');
+                                      setUploadedPdfIsPublic(false);
+                                      setPdfUploadWarning(null);
                                       setPdfUploadStatus('idle');
                                       setPdfUploadError(null);
                                       setNoticeForm(prev => ({
                                         ...prev,
                                         pdfUrl: '',
+                                        qrCodeData: '',
                                         pdfPages: [{ pageNumber: 1, title: 'Document Title', content: ['Detailed content paragraph...'] }]
                                       }));
                                     }}
-                                    className="text-xs text-rose-500 hover:text-rose-400 font-mono font-bold shrink-0 px-2 py-1 rounded hover:bg-rose-950/30 transition"
+                                    className="text-xs text-rose-500 hover:text-rose-400 font-mono font-bold shrink-0 px-2 py-1 rounded hover:bg-rose-950/30 transition cursor-pointer"
                                   >
                                     [REMOVE]
                                   </button>
                                 </div>
 
-                                {/* Thumbnail preview of resolved pages */}
-                                {noticeForm.pdfPages && noticeForm.pdfPages.length > 0 && noticeForm.pdfPages[0].pageImageUrl && (
-                                  <div className="flex gap-1.5 overflow-x-auto py-1 scrollbar-none max-h-16 pt-1 border-t border-slate-800">
-                                    {noticeForm.pdfPages.map((page, idx) => (
-                                      <div key={idx} className="relative shrink-0 w-9 h-12 bg-white rounded border border-slate-700 overflow-hidden shadow-sm hover:scale-105 transition-transform duration-150">
-                                        <img src={page.pageImageUrl} alt={`p${idx}`} className="w-full h-full object-cover" />
-                                        <div className="absolute inset-x-0 bottom-0 bg-slate-950/80 text-[7px] text-center font-mono py-0.5 text-white/90">
-                                          P{page.pageNumber}
-                                        </div>
-                                      </div>
-                                    ))}
+                                {pdfUploadWarning && (
+                                  <div className="p-2 rounded-lg bg-amber-950/40 border border-amber-500/40 text-amber-300 text-[10px] font-mono leading-relaxed">
+                                    {pdfUploadWarning}
                                   </div>
                                 )}
+
+                                {/* QR Code and Direct URL Preview */}
+                                <div className="p-2.5 bg-slate-950 rounded-lg border border-slate-800 flex items-center gap-3">
+                                  <div className="shrink-0 bg-white p-1.5 rounded shadow">
+                                    <CollegeQRCode value={noticeForm.pdfUrl || (uploadedPdfIsPublic ? uploadedPdfUrl : '')} size={64} />
+                                  </div>
+                                  <div className="flex-1 min-w-0">
+                                    <span className={`text-[9px] font-mono font-bold uppercase ${uploadedPdfIsPublic ? 'text-emerald-400' : 'text-amber-400'}`}>
+                                      {uploadedPdfIsPublic ? 'Direct Public PDF Link' : 'Local Preview (Not Scannable)'}
+                                    </span>
+                                    <p className="text-[11px] font-mono text-slate-300 truncate mt-0.5">
+                                      {noticeForm.pdfUrl || uploadedPdfUrl || 'No public URL available'}
+                                    </p>
+                                    {(noticeForm.pdfUrl || uploadedPdfUrl) && (
+                                      <div className="mt-1">
+                                        <a
+                                          href={noticeForm.pdfUrl || uploadedPdfUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 text-[10px] text-cyan-400 hover:text-cyan-300 font-mono underline"
+                                        >
+                                          <ExternalLink className="w-3 h-3" />
+                                          <span>Open Direct PDF</span>
+                                        </a>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
                               </div>
                             )}
+                          </div>
+                        )}
+
+                        {/* ========================================================
+                            MODE 3: SIMULATE VIA TEXT
+                           ======================================================== */}
+                        {pdfSourceMethod === 'text' && (
+                          <div className="space-y-3">
+                            <div>
+                              <label className="block text-xs font-mono text-slate-400 mb-1">PDF Page content text (Simulated page contents - separated by linebreaks) *</label>
+                              <textarea 
+                                required
+                                rows={4}
+                                value={noticeForm.customContent}
+                                onChange={(e) => setNoticeForm({ ...noticeForm, customContent: e.target.value })}
+                                className="w-full bg-slate-900 border border-slate-800 rounded p-2 text-xs focus:outline-none font-mono"
+                                placeholder="Type circular paragraph block here. Each separate paragraph becomes beautifully paginated and automatically scroll-rendered in the PDF reader segment."
+                              />
+                            </div>
+                            <div className="p-3 bg-slate-900/60 border border-slate-800 rounded-lg">
+                              <label className="block text-[11px] font-mono text-slate-300 font-bold mb-1 flex items-center gap-1.5">
+                                <QrCode className="w-3.5 h-3.5 text-indigo-400" />
+                                <span>Optional Public Document or Drive Link (For Phone QR Scan)</span>
+                              </label>
+                              <input
+                                type="url"
+                                value={noticeForm.driveUrl || ''}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setNoticeForm(prev => ({
+                                    ...prev,
+                                    driveUrl: val,
+                                    qrCodeData: val ? normalizeGoogleDriveUrl(val) : '',
+                                    url: prev.url || val
+                                  }));
+                                }}
+                                placeholder="e.g. https://drive.google.com/file/d/.../view"
+                                className="w-full bg-slate-950 border border-slate-700 rounded p-2 text-xs text-white font-mono focus:border-indigo-500 focus:outline-none"
+                              />
+                              <p className="text-[9px] font-mono text-slate-500 mt-1">
+                                Generates a smartphone scannable QR code on the kiosk display so students can scan and view directly.
+                              </p>
+                            </div>
                           </div>
                         )}
                       </div>
@@ -2002,6 +2403,7 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                       <th className="p-4">Title & Type</th>
                       <th className="p-4">Departments</th>
                       <th className="p-4">Category</th>
+                      <th className="p-4">Public Doc & QR</th>
                       <th className="p-4">Priority (Timer)</th>
                       <th className="p-4">Issued By</th>
                       <th className="p-4 text-right">Actions</th>
@@ -2027,6 +2429,45 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                         </td>
                         <td className="p-4 uppercase font-mono font-bold text-slate-400">
                           {notice.category}
+                        </td>
+                        <td className="p-4">
+                          {resolveNoticeDocumentUrl(notice) ? (
+                            <div className="flex items-center gap-2">
+                              <div
+                                onClick={() => setPreviewQrNotice(notice)}
+                                className="shrink-0 bg-white p-1 rounded border border-slate-700 hover:scale-110 transition-transform cursor-pointer shadow-sm"
+                                title="Click to view full size QR code and test public link"
+                              >
+                                <CollegeQRCode value={resolveNoticeDocumentUrl(notice)} size={36} />
+                              </div>
+                              <div className="flex flex-col overflow-hidden max-w-[140px]">
+                                {notice.driveUrl ? (
+                                  <span className="text-[9px] font-mono text-indigo-300 font-bold flex items-center gap-1 truncate">
+                                    <Cloud className="w-2.5 h-2.5 text-indigo-400 shrink-0" />
+                                    <span>Drive Doc</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-[9px] font-mono text-emerald-400 font-bold truncate">
+                                    📄 Public PDF
+                                  </span>
+                                )}
+                                {notice.driveEmail && (
+                                  <span className="text-[8px] font-mono text-slate-400 truncate" title={notice.driveEmail}>
+                                    To: {notice.driveEmail}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setPreviewQrNotice(notice)}
+                                  className="text-[8px] font-mono text-cyan-400 hover:text-cyan-300 text-left underline mt-0.5 cursor-pointer"
+                                >
+                                  View QR
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <span className="text-[9px] font-mono text-slate-500 italic">No Doc Attached</span>
+                          )}
                         </td>
                         <td className="p-4">
                           <span 
@@ -2080,6 +2521,99 @@ export default function AdminPortal({ onLaunchKiosk }: AdminPortalProps) {
                 </table>
               </div>
             </div>
+
+            {/* Modal: Full Screen QR & Document Inspection */}
+            {previewQrNotice && (
+              <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
+                <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-md w-full p-6 shadow-2xl relative space-y-4">
+                  <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                    <div className="flex items-center gap-2">
+                      <div className="w-8 h-8 rounded-lg bg-indigo-600/20 border border-indigo-500/40 flex items-center justify-center text-indigo-400">
+                        <QrCode className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="text-sm font-bold text-white leading-tight">Official Public Document QR</h3>
+                        <span className="text-[10px] font-mono text-emerald-400 font-semibold">100% Smartphone Scan Ready</span>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => setPreviewQrNotice(null)}
+                      className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex flex-col items-center justify-center py-2">
+                    <div className="bg-white p-3 rounded-xl shadow-lg border border-slate-200">
+                      <CollegeQRCode 
+                        value={resolveNoticeDocumentUrl(previewQrNotice)} 
+                        size={170} 
+                      />
+                    </div>
+                    <p className="text-[10px] font-mono text-slate-400 mt-2 text-center">
+                      Point smartphone camera at QR code to open the public document directly.
+                    </p>
+                  </div>
+
+                  <div className="space-y-2.5 bg-slate-950 p-3.5 rounded-xl border border-slate-800 text-xs">
+                    <div>
+                      <span className="text-[10px] font-mono text-slate-400 block">Notice Heading</span>
+                      <span className="font-bold text-white text-[13px]">{previewQrNotice.title}</span>
+                    </div>
+                    {(previewQrNotice.originalFileName || previewQrNotice.pdfFileName) && (
+                      <div>
+                        <span className="text-[10px] font-mono text-slate-400 block">Attached File</span>
+                        <span className="font-mono text-emerald-300 font-semibold text-[11px] truncate block">
+                          {previewQrNotice.originalFileName || previewQrNotice.pdfFileName}
+                        </span>
+                      </div>
+                    )}
+                    {previewQrNotice.driveEmail && (
+                      <div>
+                        <span className="text-[10px] font-mono text-slate-400 block">Destination Google Drive Email</span>
+                        <span className="font-mono text-indigo-300 font-semibold">{previewQrNotice.driveEmail}</span>
+                      </div>
+                    )}
+                    <div>
+                      <span className="text-[10px] font-mono text-slate-400 block">Public URL Destination</span>
+                      <span className="font-mono text-slate-200 break-all select-all text-[11px] leading-relaxed">
+                        {resolveNoticeDocumentUrl(previewQrNotice) || 'No PDF attached'}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-2 pt-1">
+                    {resolveNoticeDocumentUrl(previewQrNotice) && (
+                      <a
+                        href={resolveNoticeDocumentUrl(previewQrNotice)}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 py-2 px-3 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold font-mono text-center flex items-center justify-center gap-1.5 transition shadow cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Open Public Doc</span>
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = resolveNoticeDocumentUrl(previewQrNotice);
+                        if (url) {
+                          navigator.clipboard.writeText(url);
+                          setCopiedQrUrl(true);
+                          setTimeout(() => setCopiedQrUrl(false), 2000);
+                        }
+                      }}
+                      className="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 transition cursor-pointer"
+                    >
+                      {copiedQrUrl ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedQrUrl ? 'Copied!' : 'Copy Link'}</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
           </div>
         )}

@@ -1,8 +1,9 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import AdminPortal from './components/AdminPortal';
 import KioskDisplay from './components/KioskDisplay';
+import MobileNoticeViewer from './components/MobileNoticeViewer';
 import { NbkristLogo } from './components/NbkristLogo';
-import { Monitor, Shield, Sparkles, LayoutGrid, Calendar, HelpCircle } from 'lucide-react';
+import { Monitor, Shield, Sparkles, LayoutGrid, Calendar, HelpCircle, QrCode } from 'lucide-react';
 
 export default function App() {
   // Query param parsing for Raspberry Pi Smart Signage Appliance boot (?mode=kiosk)
@@ -11,13 +12,52 @@ export default function App() {
   const urlDept = searchParams?.get('dept') || 'ALL';
   const urlDeviceId = searchParams?.get('deviceId') || undefined;
 
+  // Check for mobile QR code scan navigation (?notice=notice-id or /notice/notice-id)
+  const pathParts = typeof window !== 'undefined' ? window.location.pathname.split('/').filter(Boolean) : [];
+  const isNoticePath = pathParts[0] === 'notice' && pathParts[1];
+  const initialNoticeId = searchParams?.get('notice') || searchParams?.get('noticeId') || (isNoticePath ? pathParts[1] : null);
+
+  const [activeNoticeId, setActiveNoticeId] = useState<string | null>(initialNoticeId);
   const [viewMode, setViewMode] = useState<'landing' | 'admin' | 'kiosk'>('landing');
   const [selectedDept, setSelectedDept] = useState<string>(urlDept);
+
+  // Sync notice ID if URL changes
+  useEffect(() => {
+    const handlePopState = () => {
+      const params = new URLSearchParams(window.location.search);
+      const paths = window.location.pathname.split('/').filter(Boolean);
+      const nId = params.get('notice') || params.get('noticeId') || (paths[0] === 'notice' ? paths[1] : null);
+      setActiveNoticeId(nId);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const launchKiosk = (dept: string) => {
     setSelectedDept(dept);
     setViewMode('kiosk');
   };
+
+  // MOBILE NOTICE VIEWER: When a student or faculty member scans the QR code from the screen
+  if (activeNoticeId) {
+    return (
+      <MobileNoticeViewer
+        noticeId={activeNoticeId}
+        onBackToBoard={() => {
+          setActiveNoticeId(null);
+          if (window.history.pushState) {
+            window.history.pushState({}, '', window.location.pathname);
+          }
+        }}
+        onSelectNotice={(id) => {
+          setActiveNoticeId(id);
+          if (window.history.pushState) {
+            window.history.pushState({}, '', `/?notice=${encodeURIComponent(id)}`);
+          }
+        }}
+      />
+    );
+  }
 
   // HARDENED APPLIANCE MODE: When ?mode=kiosk is active, directly render KioskDisplay
   // Admin controls, landing page, and floating HUD are strictly disabled and cannot be accessed.
